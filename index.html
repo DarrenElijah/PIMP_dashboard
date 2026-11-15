@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
   <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
 
-  <link rel="stylesheet" href="styles.css?v=20261103-material-list-no-wheel" />
+  <link rel="stylesheet" href="styles.css?v=20261115-invoice-due" />
 
   <!--
     Performance: Supabase is the only library needed for the app to start, so it
@@ -145,7 +145,7 @@
                 <tr>
                   <th>Job</th>
                   <th>Client</th>
-                  <th>Schedule</th>
+                  <th>Submitted / Due</th>
                   <th>Invoice Status</th>
                   <th>Rate Total</th>
                   <th>Actions</th>
@@ -454,7 +454,6 @@
               <label>Status
                 <select name="status">
                   <option value="unsent">Unsent</option>
-                  <option value="awaiting_approval">Awaiting Approval</option>
                   <option value="approved">Submitted</option>
                   <option value="paid">Paid</option>
                 </select>
@@ -599,75 +598,32 @@ Account # __________</textarea>
 
       <section id="timesheetsView" class="view">
         <div class="timesheet-workspace">
-          <form id="timesheetForm" class="panel timesheet-builder-panel">
-            <input type="hidden" name="timesheet_group_id" />
-            <div class="panel-header compact timesheet-page-header">
-              <div>
-                <h3>Insulation Daily Time Sheet</h3>
-                <p class="tiny">Select a job to auto-fill the client contact, project name, job number, location, and today's date. Add the employees working that day and their hours, then save or download the timecard.</p>
+          <!-- Timesheets are uploaded, not filled in here: pick the week, add the
+               files (any type). They are filed by week below, not by job. -->
+          <form id="timesheetUploadForm" class="panel timesheet-upload-panel" novalidate>
+            <div class="timesheet-upload-intro">
+              <h3>Upload Timesheets</h3>
+              <p class="tiny">Pick the week the timesheets are for, then add the files. Any file type works: PDFs, photos, spreadsheets or Word documents.</p>
+            </div>
+            <div class="timesheet-upload-fields">
+              <div class="timesheet-upload-week">
+                <label for="timesheetUploadWeek">Week</label>
+                <div class="timesheet-week-picker">
+                  <button class="timesheet-week-step" type="button" data-timesheet-week-step="-1" aria-label="Previous week" title="Previous week">‹</button>
+                  <input id="timesheetUploadWeek" type="date" aria-describedby="timesheetUploadWeekHint" />
+                  <button class="timesheet-week-step" type="button" data-timesheet-week-step="1" aria-label="Next week" title="Next week">›</button>
+                </div>
+                <span class="field-hint" id="timesheetUploadWeekHint">Pick any day in the week.</span>
               </div>
-              <div class="timesheet-header-actions">
-                <button class="btn ghost" id="newTimesheetDayBtn" type="button">New Daily Sheet</button>
-                <button class="btn ghost" id="downloadTimesheetPdfBtn" type="button">Download PDF</button>
-                <button class="btn primary" type="submit">Save Timesheet</button>
+              <div class="timesheet-upload-files">
+                <label for="timesheetUploadFile">Timesheet files</label>
+                <input id="timesheetUploadFile" type="file" multiple aria-describedby="timesheetUploadFileHint" />
+                <span class="field-hint" id="timesheetUploadFileHint">Choose one or more files, or drop them here.</span>
+                <ul id="timesheetUploadList" class="timesheet-upload-list" hidden></ul>
               </div>
             </div>
-
-            <section class="timesheet-job-control-card" aria-label="Timesheet job selector">
-              <label class="timesheet-job-picker">Select Job to Autofill
-                <select name="job_id" class="job-select timesheet-job-select"></select>
-              </label>
-              <div id="timesheetJobSummary" class="timesheet-job-summary">
-                <strong>No job selected</strong>
-                <span>Choose a job above. The timecard below will fill client contact, project name, job number, location, and date automatically.</span>
-              </div>
-            </section>
-
-            <div class="timesheet-page-fit">
-              <article id="timesheetSheet" class="timesheet-template-document timesheet-template-editor">
-                <div class="timesheet-top-rule"></div>
-                <div class="timesheet-title">Insulation Daily Time Sheet:</div>
-                <div class="timesheet-logo-wrap">
-                  <img src="NEW_logo.png" alt="PIMP" width="110" height="64" decoding="async" />
-                  <strong>PIMP</strong>
-                </div>
-
-
-                <label class="ts-label ts-customer-label">Client Contact:</label>
-                <input class="ts-cell ts-customer-value" name="customer" readonly />
-                <label class="ts-label ts-afe-label">Project Name:</label>
-                <input class="ts-cell ts-afe-value" name="customer_afe_no" readonly />
-
-                <label class="ts-label ts-pms-label">Job Number:</label>
-                <input class="ts-cell ts-pms-value" name="pms_job_number" readonly />
-                <label class="ts-label ts-date-label">Date :</label>
-                <input class="ts-cell ts-date-value" name="work_date" type="date" required />
-
-                <label class="ts-label ts-location-label">Location:</label>
-                <input class="ts-cell ts-location-value" name="location" readonly />
-
-                <label class="ts-label ts-description-label">Description of Services:</label>
-                <textarea class="ts-cell ts-description-value" name="description_of_services"></textarea>
-
-                <table class="timesheet-employee-grid">
-                  <thead>
-                    <tr class="timesheet-section-row">
-                      <th colspan="8">EMPLOYEES <button class="sheet-add-btn timesheet-add-row-btn" id="addTimesheetEmployeeBtn" type="button">+ row</button></th>
-                    </tr>
-                    <tr>
-                      <th>Emp ID</th>
-                      <th>Emp Name</th>
-                      <th>Classification</th>
-                      <th>Hours</th>
-                      <th>TR</th>
-                      <th>PD</th>
-                      <th class="timesheet-notes-head">Notes</th>
-                      <th class="timesheet-row-action-head"></th>
-                    </tr>
-                  </thead>
-                  <tbody id="timesheetEmployeeRows"></tbody>
-                </table>
-              </article>
+            <div class="timesheet-upload-actions">
+              <button class="btn primary" id="timesheetUploadSubmitBtn" type="submit">Upload</button>
             </div>
           </form>
 
@@ -678,45 +634,12 @@ Account # __________</textarea>
               <div class="table-toolbar-inline">
                 <input id="timesheetsSearch" class="table-search" type="search" placeholder="Search timesheets..." />
                 <span id="timesheetsCount" class="pill" title="Weeks shown">0</span>
-                <button class="btn ghost" id="uploadTimesheetPdfBtn" type="button">Upload Timesheet PDF</button>
               </div>
             </div>
-            <p class="table-help">Timesheets are filed in weekly folders (Monday–Sunday), with a folder for each job inside. Upload a timesheet PDF to any week.</p>
-            <!-- Week and job folder cards; the id is kept from the old table because other code looks it up. -->
+            <p class="table-help">Timesheets are filed in weekly folders (Monday–Sunday).</p>
+            <!-- Week folder cards; the id is kept from the old table because other code looks it up. -->
             <div class="timesheet-weeks" id="timesheetsTable"></div>
           </section>
-        </div>
-
-        <div id="timesheetUploadModalOverlay" class="job-modal-overlay hidden" aria-hidden="true">
-          <div class="job-modal-card timesheet-upload-card" role="dialog" aria-modal="true" aria-labelledby="timesheetUploadTitle">
-            <div class="job-modal-header">
-              <div>
-                <p class="eyebrow">Timesheets</p>
-                <h3 id="timesheetUploadTitle">Upload Timesheet PDF</h3>
-              </div>
-              <button class="icon-btn job-modal-close" id="closeTimesheetUploadBtn" type="button" aria-label="Close upload popup">×</button>
-            </div>
-            <form id="timesheetUploadForm" class="job-modal-form">
-              <div class="form-grid">
-                <label>Week
-                  <input id="timesheetUploadWeek" type="date" required />
-                  <span class="field-hint" id="timesheetUploadWeekHint">Pick any day in the week.</span>
-                </label>
-                <label>Job
-                  <select id="timesheetUploadJob"></select>
-                  <span class="field-hint">Optional. Leave blank for a timesheet covering several jobs.</span>
-                </label>
-                <label class="wide">Timesheet PDF
-                  <input id="timesheetUploadFile" type="file" accept="application/pdf,.pdf" multiple required />
-                  <span class="field-hint">You can choose more than one PDF; each is filed under this week.</span>
-                </label>
-              </div>
-              <div class="form-actions job-modal-actions">
-                <button class="btn ghost" id="cancelTimesheetUploadBtn" type="button">Cancel</button>
-                <button class="btn primary" id="timesheetUploadSubmitBtn" type="submit">Upload</button>
-              </div>
-            </form>
-          </div>
         </div>
       </section>
 
@@ -738,6 +661,7 @@ Account # __________</textarea>
                   <th>Email</th>
                   <th>Phone</th>
                   <th>Pay Rate</th>
+                  <th>Per Diem</th>
                   <th>Document</th>
                   <th>Status</th>
                   <th>Actions</th>
@@ -772,13 +696,14 @@ Account # __________</textarea>
                     <option value="Office">Office</option>
                   </select>
                 </label>
+                <label>Pay Rate ($/hr)<input name="pay_rate" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00" /></label>
+                <label>Per Diem ($/day)<input name="per_diem_rate" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00" /></label>
                 <label>Status
                   <select name="status">
                     <option value="active">Active</option>
                     <option value="inactive">Inactive</option>
                   </select>
                 </label>
-                <label>Pay Rate ($/hr)<input name="pay_rate" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00" /></label>
               </div>
 
               <div class="employee-doc-block">
@@ -1021,7 +946,20 @@ Account # __________</textarea>
               </label>
               <label>Amount ($)<input name="amount" type="number" step="0.01" min="0" required /></label>
               <label>Date<input name="expense_date" type="date" /></label>
-              <label>Vendor<input name="vendor" placeholder="Optional" /></label>
+              <label class="expense-vendor-field">Vendor<input name="vendor" placeholder="Optional" /></label>
+              <!-- Payroll only: works out the pay from hours and per diem days. -->
+              <label class="payroll-employee-field hidden">Employee
+                <select name="payroll_employee_id"><option value="">Choose employee…</option></select>
+              </label>
+              <div class="payroll-calc hidden" id="payrollCalc" role="group" aria-label="Pay calculator">
+                <label class="payroll-job">Job
+                  <select name="payroll_job_id"><option value="">No job</option></select>
+                </label>
+                <label class="payroll-hours">Hours<input name="payroll_hours" type="text" inputmode="decimal" autocomplete="off" placeholder="0" /></label>
+                <label class="payroll-days">Per Diem Days<input name="payroll_per_diem_days" type="text" inputmode="decimal" autocomplete="off" placeholder="0" /></label>
+                <!-- Rates come from the employee's record on the Employees page. -->
+                <div class="payroll-summary" id="payrollSummary" aria-live="polite"></div>
+              </div>
               <label class="wide">Note<textarea name="note" rows="2" placeholder="Optional"></textarea></label>
               <label class="wide">Receipt scan (PDF/Image)<input name="receipt" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.heic" />
                 <span id="expenseReceiptHint" class="tiny hidden">This expense already has a receipt. Choosing a new file replaces it; leave empty to keep the current one.</span>
@@ -1096,6 +1034,6 @@ Account # __________</textarea>
   </dialog>
 
 
-  <script defer src="app.js?v=20261104-material-list-prices"></script>
+  <script defer src="app.js?v=20261115-invoice-due"></script>
 </body>
 </html>

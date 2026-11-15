@@ -13107,10 +13107,151 @@ input[type="search"] {
   box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.12);
 }
 
-/* --- Timesheets: week cards > job cards > sheets and PDFs ---
-   Each level looks different at a glance: a week has a blue title bar, a job
-   inside it is a white card with a blue left edge, and an open job lists its
-   sheets and PDFs as plain rows. */
+/* --- Timesheets page: upload form, then week folders of files ---------------
+   The page asks for the week and the files (any type). Saved Timesheets is one
+   card per week with a blue title bar; open, it lists the week's files. */
+.timesheet-upload-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  border: 1px solid #c9d8ee;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.timesheet-upload-panel.is-dragover {
+  border-color: var(--brand);
+  background: #f5f9ff;
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.12);
+}
+
+.timesheet-upload-intro h3 {
+  margin: 0 0 4px;
+}
+
+.timesheet-upload-intro p {
+  margin: 0;
+}
+
+.timesheet-upload-fields {
+  display: grid;
+  grid-template-columns: minmax(250px, 340px) minmax(0, 1fr);
+  gap: 16px 20px;
+  align-items: start;
+}
+
+.timesheet-upload-week,
+.timesheet-upload-files {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+}
+
+.timesheet-upload-week > label,
+.timesheet-upload-files > label {
+  color: #334155;
+  font-size: 0.88rem;
+  font-weight: 700;
+}
+
+.timesheet-week-picker {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.timesheet-week-step {
+  width: 42px;
+  height: 46px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #fff;
+  color: var(--brand-dark);
+  font-size: 1.4rem;
+  font-weight: 800;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.timesheet-week-step:hover {
+  border-color: #93c5fd;
+  background: var(--brand-soft);
+}
+
+.timesheet-week-step:focus-visible {
+  outline: 3px solid rgba(37, 99, 235, 0.35);
+  outline-offset: 2px;
+}
+
+#timesheetUploadWeekHint {
+  color: var(--brand-dark);
+  font-weight: 700;
+}
+
+/* The file box is the drop target, so make it look like one. */
+#timesheetUploadFile {
+  min-height: 46px;
+  padding: 12px 14px;
+  border: 1.5px dashed #93c5fd;
+  background: #eff6ff;
+  cursor: pointer;
+}
+
+.timesheet-upload-list {
+  display: grid;
+  gap: 4px;
+  margin: 2px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  list-style: none;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.timesheet-upload-list[hidden] {
+  display: none;
+}
+
+.timesheet-upload-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 0.86rem;
+}
+
+.timesheet-upload-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 700;
+}
+
+.timesheet-upload-list small {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.timesheet-upload-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.timesheet-upload-actions .btn {
+  min-width: 160px;
+}
+
+@media (max-width: 760px) {
+  .timesheet-upload-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .timesheet-upload-actions .btn {
+    width: 100%;
+  }
+}
+
 .timesheet-weeks {
   display: grid;
   gap: 14px;
@@ -13192,6 +13333,11 @@ input[type="search"] {
   font-weight: 600;
 }
 
+.ts-week.is-this-week .ts-title small {
+  color: var(--brand-dark);
+}
+
+/* The count beside a week's title (files, or items when it has old daily sheets). */
 .ts-hours {
   flex: 0 0 auto;
   display: grid;
@@ -13243,55 +13389,15 @@ input[type="search"] {
 }
 
 .ts-week-body {
-  display: grid;
-  gap: 10px;
-  padding: 14px 16px 16px;
+  padding: 12px 16px 16px;
   background: #f6f8fb;
 }
 
-.ts-job {
-  border: 1px solid var(--line);
-  border-left: 4px solid var(--brand);
-  border-radius: 14px;
-  background: #ffffff;
-  overflow: hidden;
-}
-
-.ts-job > .ts-head {
-  padding: 8px 14px;
-}
-
-.ts-job.is-open > .ts-head {
-  border-bottom: 1px solid var(--line);
-  background: #fbfdff;
-}
-
-.ts-job .ts-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  background: var(--brand-soft);
-  box-shadow: none;
-  font-size: 1.05rem;
-}
-
-.ts-job .ts-title strong {
-  font-size: 0.95rem;
-}
-
-.ts-job .ts-hours strong {
-  font-size: 1rem;
-}
-
-.ts-job-body,
-.ts-week-files {
+.ts-files {
   display: grid;
   gap: 2px;
-  padding: 4px 0 8px;
-}
-
-.ts-week-files {
-  border: 1px dashed var(--line-strong);
+  padding: 4px 0;
+  border: 1px solid var(--line);
   border-radius: 14px;
   background: #ffffff;
 }
@@ -13373,15 +13479,6 @@ input[type="search"] {
     grid-column: 1 / -1;
     justify-content: flex-start;
   }
-}
-
-.timesheet-upload-card {
-  width: min(620px, calc(100vw - 32px));
-}
-
-/* Hints of different lengths sit under their fields; keep the fields level. */
-.timesheet-upload-card .form-grid {
-  align-items: start;
 }
 
 /* --------------------------------------------------------------------------
@@ -14109,4 +14206,263 @@ body.material-picker-open {
     flex: 1 1 0;
     min-width: 0;
   }
+}
+
+/* ==========================================================================
+   Finances: payroll pay calculator in the expense form (Payroll category).
+   Hours × the employee's pay rate + per diem days × their per diem rate fills
+   Amount. The rates come from the Employees page and are shown read-only in
+   the summary card. Columns follow the expense form grid: 4 wide (inputs on
+   the left, summary on the right), 2 below 1180px, 1 on phones.
+   ========================================================================== */
+#expenseForm .payroll-calc {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-areas:
+    "job job sum sum"
+    "hours days sum sum";
+  gap: 13px;
+  align-items: end;
+  padding: 14px;
+  border: 1px solid #c6eedb;
+  border-radius: 18px;
+  background: linear-gradient(180deg, #f3fcf7 0%, #fafefc 100%);
+}
+
+#expenseForm .payroll-calc.hidden {
+  display: none !important;
+}
+
+#expenseForm .payroll-job { grid-area: job; }
+#expenseForm .payroll-hours { grid-area: hours; }
+#expenseForm .payroll-days { grid-area: days; }
+#expenseForm .payroll-summary { grid-area: sum; }
+
+#expenseForm .payroll-calc input {
+  font-variant-numeric: tabular-nums;
+}
+
+#expenseForm .payroll-summary {
+  align-self: stretch;
+  display: grid;
+  align-content: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 12px 16px;
+  border: 1px solid #d5f2e3;
+  border-radius: 14px;
+  background: #fff;
+  font-size: 0.86rem;
+  color: #334155;
+}
+
+/* The employee's rates, read-only. */
+#expenseForm .payroll-rates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  padding-bottom: 7px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid #e6f6ee;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+#expenseForm .payroll-rates strong {
+  color: var(--ink);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+#expenseForm .payroll-missing {
+  color: #b45309;
+  font-style: normal;
+  font-weight: 800;
+}
+
+#expenseForm .payroll-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+
+#expenseForm .payroll-line span {
+  min-width: 0;
+}
+
+#expenseForm .payroll-line strong {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+#expenseForm .payroll-line.payroll-total {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed #c6eedb;
+  color: #047857;
+  font-weight: 800;
+}
+
+#expenseForm .payroll-line.payroll-total strong {
+  font-weight: 900;
+  font-size: 1rem;
+}
+
+#expenseForm .payroll-hint,
+#expenseForm .payroll-note,
+#expenseForm .payroll-warning {
+  margin: 0;
+  line-height: 1.4;
+}
+
+#expenseForm .payroll-hint,
+#expenseForm .payroll-note {
+  color: var(--muted);
+}
+
+#expenseForm .payroll-note {
+  font-size: 0.8rem;
+}
+
+#expenseForm .payroll-warning {
+  color: #b45309;
+  font-weight: 700;
+}
+
+#expenseForm .payroll-fix-btn {
+  margin-left: 4px;
+  white-space: nowrap;
+}
+
+/* Amount while the calculator fills it. */
+#expenseForm label.is-calculated input[name="amount"] {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+  color: #047857;
+  font-weight: 800;
+  cursor: default;
+  box-shadow: none;
+}
+
+@media (max-width: 1180px) {
+  #expenseForm .payroll-calc {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-areas:
+      "job job"
+      "hours days"
+      "sum sum";
+  }
+}
+
+@media (max-width: 640px) {
+  #expenseForm .payroll-calc {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "job" "hours" "days" "sum";
+    padding: 12px;
+  }
+}
+
+/* ==========================================================================
+   Job Details: "Add an existing document" as the third card beside Cost
+   Tracker and Invoice (it took the Timesheets card's place on 2026-11-15).
+   Same shape as those cards, with a blue edge; type on top, then the file
+   box with the Add to Job button beside it.
+   ========================================================================== */
+#jobDetailsModalBody .job-documents-status-grid > .job-detail-upload-card.job-detail-upload-tile {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) !important;
+  align-content: start !important;
+  align-items: stretch !important;
+  gap: 10px !important;
+  min-width: 0;
+  margin: 0;
+  padding: 14px !important;
+  border: 1px solid #bfdbfe;
+  border-left: 5px solid var(--brand);
+  border-radius: 18px;
+  background: linear-gradient(180deg, #ffffff 0%, #f8fbff 100%);
+  box-shadow: none;
+}
+
+#jobDetailsModalBody .job-detail-upload-tile .job-detail-upload-heading {
+  display: block;
+  min-height: 0 !important;
+}
+
+#jobDetailsModalBody .job-detail-upload-tile .setup-eyebrow {
+  display: block;
+  margin: 0;
+}
+
+#jobDetailsModalBody .job-detail-upload-tile .job-detail-upload-form {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) auto !important;
+  grid-template-areas:
+    "type type"
+    "file add";
+  align-items: end;
+  gap: 8px !important;
+  margin: 0;
+}
+
+#jobDetailsModalBody .job-detail-upload-tile .job-detail-upload-form > label:not(.job-detail-upload-file) {
+  grid-area: type;
+  gap: 5px;
+  font-size: 0.8rem;
+}
+
+#jobDetailsModalBody .job-detail-upload-tile .job-detail-upload-file {
+  grid-area: file;
+  min-width: 0;
+}
+
+#jobDetailsModalBody .job-detail-upload-tile .job-detail-upload-form > button[type="submit"] {
+  grid-area: add;
+  width: auto;
+  white-space: nowrap;
+  padding: 11px 14px;
+}
+
+#jobDetailsModalBody .job-detail-upload-tile select,
+#jobDetailsModalBody .job-detail-upload-tile input[type="file"] {
+  min-width: 0;
+  padding: 9px 12px;
+  font-size: 0.86rem;
+}
+
+/* Phones: the button under the file box. */
+@media (max-width: 560px) {
+  #jobDetailsModalBody .job-detail-upload-tile .job-detail-upload-form {
+    grid-template-columns: minmax(0, 1fr) !important;
+    grid-template-areas:
+      "type"
+      "file"
+      "add";
+  }
+
+  #jobDetailsModalBody .job-detail-upload-tile .job-detail-upload-form > button[type="submit"] {
+    width: 100%;
+  }
+}
+
+/* Open / Closed Jobs "Invoice Submitted" column: no date yet reads quieter. */
+.dashboard-active-jobs-table .oj-submitted-cell .oj-submitted-none {
+  color: #94a3b8 !important;
+  font-weight: 600 !important;
+}
+
+/* Open / Closed Jobs "Submitted / Due": the due date chip under the submitted
+   date. Past due reads red; a company without payment terms reads amber. */
+.dashboard-active-jobs-table .oj-submitted-cell .oj-due.is-overdue {
+  color: #b91c1c !important;
+  background: #fee2e2 !important;
+}
+
+.dashboard-active-jobs-table .oj-submitted-cell .oj-due-missing {
+  color: #92400e !important;
+  background: #fef3c7 !important;
 }

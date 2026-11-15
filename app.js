@@ -194,21 +194,119 @@ else prewarmExportLibraries();
     "select[data-inline-invoice-status-id]"
   ].join(",");
 
+  /* Invoice statuses are Unsent, Submitted (stored as "approved") and Paid.
+     Awaiting Approval was dropped on 2026-11-15 (Darren). Invoices still
+     saved with it, or with the older sent / pending / overdue, show as
+     Submitted (they were already sent to the client and Finances counts them
+     as billed); drafts show as Unsent. Nothing stored is rewritten. */
+  const SUBMITTED_ALIASES = ["approved", "submitted", "submit", "approve", "awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue"];
+
   function normalizeInvoiceStatusEarly(value) {
     const raw = String(value || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
-    if (["paid"].includes(raw)) return "paid";
-    if (["approved", "submitted", "submit", "approve"].includes(raw)) return "approved";
-    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue", "draft"].includes(raw)) return "awaiting_approval";
+    if (raw === "paid") return "paid";
+    if (SUBMITTED_ALIASES.includes(raw)) return "approved";
     return "unsent";
   }
 
   function invoiceStatusLabelEarly(value) {
     const status = normalizeInvoiceStatusEarly(value);
     if (status === "approved") return "Submitted";
-    if (status === "awaiting_approval") return "Awaiting Approval";
     if (status === "paid") return "Paid";
     return "Unsent";
   }
+
+  /* The day an invoice was marked Submitted is kept in its summary JSON as
+     summary.submittedDate ("YYYY-MM-DD"), so no new column is needed. The
+     Open / Closed Jobs "Submitted / Due" column shows it. */
+  function invoiceSummaryObject(invoice) {
+    const value = invoice?.summary;
+    if (value && typeof value === "object") return value;
+    try {
+      const parsed = JSON.parse(value || "{}");
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function submittedDateOf(invoice) {
+    const value = String(invoiceSummaryObject(invoice).submittedDate || "");
+    return /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : "";
+  }
+
+  function localToday() {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  }
+
+  // The summary to save with a status change, or null when the date doesn't
+  // change. Changing to Submitted records today; a Paid invoice put back to
+  // Submitted keeps the date it already had; Unsent clears it; Paid keeps it.
+  function summaryForStatusChange(invoice, nextStatus) {
+    const previous = normalizeInvoiceStatusEarly(invoice?.status);
+    const next = normalizeInvoiceStatusEarly(nextStatus);
+    const summary = { ...invoiceSummaryObject(invoice) };
+    const had = submittedDateOf(invoice);
+    if (next === "approved" && previous !== "approved") {
+      const date = previous === "paid" && had ? had : localToday();
+      if (date === had) return null;
+      summary.submittedDate = date;
+      return summary;
+    }
+    if (next === "unsent" && had) {
+      delete summary.submittedDate;
+      return summary;
+    }
+    return null;
+  }
+
+  /* Due date (Darren, 2026-11-15): the submitted date plus the payment terms
+     of the job's company on the Companies page. A job names its company as
+     text, matched to a Companies row the way the invoice's Bill To is. */
+  function termsDays(terms) {
+    const text = String(terms ?? "").trim();
+    if (!text) return null;
+    const net = /net\s*-?\s*(\d{1,3})/i.exec(text);
+    if (net) return Number(net[1]);
+    const days = /(\d{1,3})\s*(?:days?|d)\b/i.exec(text);
+    if (days) return Number(days[1]);
+    const first = /(\d{1,3})/.exec(text);
+    if (first) return Number(first[1]);
+    return /receipt|upon|immediate/i.test(text) ? 0 : null;
+  }
+
+  function companyForJob(job) {
+    const key = String(job?.company_name || "").trim().toLowerCase();
+    if (!key) return null;
+    return (state?.data?.companies || []).find((row) => String(row.company_name || "").trim().toLowerCase() === key) || null;
+  }
+
+  function addDays(isoDay, days) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDay || ""));
+    if (!match) return "";
+    const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + Number(days || 0));
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  }
+
+  // { submitted, due, days, company, terms } for a job's invoice. `due` is ""
+  // when the invoice has no submitted date or the company has no usable terms.
+  function dueInfo(invoice, job) {
+    const submitted = submittedDateOf(invoice);
+    const company = companyForJob(job);
+    const terms = String(company?.terms ?? "").trim();
+    const days = termsDays(terms);
+    return { submitted, company, terms, days, due: submitted && days !== null ? addDays(submitted, days) : "" };
+  }
+
+  window.PIMP_invoiceStatus = {
+    normalize: normalizeInvoiceStatusEarly,
+    label: invoiceStatusLabelEarly,
+    submittedDateOf,
+    summaryForStatusChange,
+    termsDays,
+    dueInfo,
+    today: localToday
+  };
 
   function invoiceIdFromSelect(select) {
     return select?.dataset?.openJobsInvoiceStatusId
@@ -264,12 +362,12 @@ else prewarmExportLibraries();
     });
   }
 
-  function updateLocalInvoice(invoiceId, status) {
+  function updateLocalInvoice(invoiceId, status, summary) {
     try {
       const now = new Date().toISOString();
       state.data.invoices = (state.data.invoices || []).map((invoice) =>
         String(invoice.id || "") === String(invoiceId || "")
-          ? { ...invoice, status, last_synced_at: now }
+          ? { ...invoice, status, last_synced_at: now, ...(summary !== undefined ? { summary } : {}) }
           : invoice
       );
     } catch {}
@@ -295,6 +393,10 @@ else prewarmExportLibraries();
 
     const previousInvoice = (state?.data?.invoices || []).find((invoice) => String(invoice.id || "") === String(invoiceId || ""));
     const previousStatus = normalizeInvoiceStatusEarly(previousInvoice?.status);
+    // The stored value goes back on a failed save, not its display form.
+    const previousStored = previousInvoice ? previousInvoice.status : previousStatus;
+    const previousSummary = previousInvoice ? previousInvoice.summary : undefined;
+    const nextSummary = previousInvoice ? summaryForStatusChange(previousInvoice, status) : null;
 
     if (!state?.supabase || !state?.session) {
       updateSelectDisplay(select, previousStatus);
@@ -304,24 +406,27 @@ else prewarmExportLibraries();
 
     updateSelectDisplay(select, status);
     updateMatchingInvoiceControls(invoiceId, status);
-    updateLocalInvoice(invoiceId, status);
+    updateLocalInvoice(invoiceId, status, nextSummary || undefined);
     select.disabled = true;
     select.classList.add("is-saving");
 
     try {
       const now = new Date().toISOString();
+      const changes = { status, last_synced_at: now };
+      if (nextSummary) changes.summary = nextSummary;
       const { error } = await state.supabase
         .from("invoices")
-        .update({ status, last_synced_at: now })
+        .update(changes)
         .eq("id", invoiceId);
       if (error) throw error;
 
-      updateLocalInvoice(invoiceId, status);
+      updateLocalInvoice(invoiceId, status, nextSummary || undefined);
       updateMatchingInvoiceControls(invoiceId, status);
       refreshCurrentTablesSafely();
-      safeToast(status === "paid" ? "Invoice marked Paid." : `Invoice status changed to ${invoiceStatusLabelEarly(status)}.`);
+      const stamped = status === "approved" && nextSummary?.submittedDate ? ` Submitted date: ${nextSummary.submittedDate.slice(5, 7)}/${nextSummary.submittedDate.slice(8, 10)}/${nextSummary.submittedDate.slice(0, 4)}.` : "";
+      safeToast(status === "paid" ? "Invoice marked Paid." : `Invoice status changed to ${invoiceStatusLabelEarly(status)}.${stamped}`);
     } catch (error) {
-      updateLocalInvoice(invoiceId, previousStatus);
+      updateLocalInvoice(invoiceId, previousStored, previousSummary);
       updateMatchingInvoiceControls(invoiceId, previousStatus);
       updateSelectDisplay(select, previousStatus);
       safeToast(error?.message || "Invoice status could not be updated.", true);
@@ -983,7 +1088,9 @@ function renderFinances() {
     const id = financeEscape(row.id);
     const dateText = financeEscape(formatDate(row.expense_date));
     const amountText = financeEscape(money(row.amount));
-    const details = financeEscape(row.vendor ? `${row.vendor}${row.note ? " — " + row.note : ""}` : (row.note || "-"));
+    // A payroll note's breakdown and the typed note are on separate lines.
+    const details = financeEscape(row.vendor ? `${row.vendor}${row.note ? " — " + row.note : ""}` : (row.note || "-"))
+      .replace(/\n/g, "<br>");
     const receiptCell = financeExpenseHasReceipt(row)
       ? `<button class="link-btn" type="button" data-view-receipt="${id}">View</button>` +
         `<button class="link-btn" type="button" data-download-receipt="${id}">Download</button>`
@@ -2638,6 +2745,7 @@ function loadEmployeeIntoForm(employee) {
   setFormValue(form, "role", employee.role || "Insulator");
   setFormValue(form, "status", employee.status || "active");
   setFormValue(form, "pay_rate", employee.pay_rate ?? "");
+  setFormValue(form, "per_diem_rate", employee.per_diem_rate ?? "");
 
   setEmployeeFormMode(true);
   try { window.PIMP_refreshEmployeeDocuments?.(); } catch {}
@@ -3658,8 +3766,11 @@ async function handleCreateEmployee(event) {
   const pendingDocFile = form.querySelector("#employeeDocumentFile")?.files?.[0] || null;
   const pendingDocLabel = (form.querySelector("#employeeDocumentLabel")?.value || "").trim() || null;
 
-  const payRateRaw = String(values.pay_rate ?? "").trim();
-  const payRate = payRateRaw === "" ? null : Number(payRateRaw);
+  const optionalRate = (raw) => {
+    const text = String(raw ?? "").trim();
+    const value = text === "" ? null : Number(text);
+    return Number.isFinite(value) ? value : null;
+  };
 
   const payload = {
     full_name: String(values.full_name || "").trim(),
@@ -3667,7 +3778,8 @@ async function handleCreateEmployee(event) {
     phone: values.phone ? String(values.phone).trim() : null,
     role: values.role || null,
     status: values.status || "active",
-    pay_rate: Number.isFinite(payRate) ? payRate : null
+    pay_rate: optionalRate(values.pay_rate),
+    per_diem_rate: optionalRate(values.per_diem_rate)
   };
 
   if (!payload.full_name) {
@@ -3678,23 +3790,33 @@ async function handleCreateEmployee(event) {
   const saveEmployeeRow = (data) =>
     editingId ? updateRow("employees", editingId, data) : insertRow("employees", data);
 
+  // The pay_rate and per_diem_rate columns may not exist in Supabase yet.
+  // Rather than block the whole save, drop the missing one and retry, then warn
+  // if a value was lost. Supabase names the missing column in its error; when
+  // it doesn't, both optional columns are dropped.
+  const OPTIONAL_COLUMNS = { pay_rate: "pay rate", per_diem_rate: "per diem" };
+
   try {
     let employee;
-    let payRateDropped = false;
-    try {
-      employee = await saveEmployeeRow(payload);
-    } catch (error) {
-      // The pay_rate column may not exist in Supabase yet. Rather than block the
-      // whole save, retry without it and warn — the rest of the record still saves.
-      const message = String(error?.message || error).toLowerCase();
-      if ("pay_rate" in payload && /pay_rate|column|schema cache|does not exist|could not find/.test(message)) {
-        const { pay_rate, ...withoutPayRate } = payload;
-        employee = await saveEmployeeRow(withoutPayRate);
-        payRateDropped = true;
-      } else {
-        throw error;
+    const droppedColumns = [];
+    let attempt = { ...payload };
+    for (;;) {
+      try {
+        employee = await saveEmployeeRow(attempt);
+        break;
+      } catch (error) {
+        const message = String(error?.message || error).toLowerCase();
+        const remaining = Object.keys(OPTIONAL_COLUMNS).filter((column) => column in attempt);
+        if (!remaining.length || !/column|schema cache|does not exist|could not find|pay_rate|per_diem_rate/.test(message)) throw error;
+        const named = remaining.filter((column) => message.includes(column));
+        (named.length ? named : remaining).forEach((column) => {
+          delete attempt[column];
+          droppedColumns.push(column);
+        });
       }
     }
+    // Only a column that held a value lost anything.
+    const lostColumns = droppedColumns.filter((column) => payload[column] != null);
 
     // Upload the attached document (if any) now that the employee has an id.
     let docUploadError = null;
@@ -3730,8 +3852,10 @@ async function handleCreateEmployee(event) {
       showToast(/employee_documents|relation .* does not exist|could not find the table|schema cache/i.test(message)
         ? "Employee saved, but the document was not uploaded — the employee_documents table does not exist in Supabase yet."
         : `Employee saved, but the document upload failed: ${message}`, true);
-    } else if (payRateDropped) {
-      showToast("Employee saved, but pay rate was not stored — add a pay_rate column to the employees table in Supabase.", true);
+    } else if (lostColumns.length) {
+      const what = lostColumns.map((column) => OPTIONAL_COLUMNS[column]).join(" and ");
+      const columns = lostColumns.map((column) => `a ${column} column`).join(" and ");
+      showToast(`Employee saved, but ${what} ${lostColumns.length > 1 ? "were" : "was"} not stored — add ${columns} to the employees table in Supabase.`, true);
     } else {
       showToast(editingId ? "Employee updated and saved to Supabase." : "Employee added to the website table and saved to Supabase.");
     }
@@ -3857,6 +3981,7 @@ function renderEmployees() {
       <td data-label="Email">${escapeHtml(employee.email || "-")}</td>
       <td data-label="Phone">${escapeHtml(employee.phone || "-")}</td>
       <td data-label="Pay Rate">${employee.pay_rate != null && employee.pay_rate !== "" ? escapeHtml(money(employee.pay_rate) + "/hr") : "-"}</td>
+      <td data-label="Per Diem">${employee.per_diem_rate != null && employee.per_diem_rate !== "" ? escapeHtml(money(employee.per_diem_rate) + "/day") : "-"}</td>
       <td data-label="Document">${typeof window.PIMP_employeeHasDocument === "function" && window.PIMP_employeeHasDocument(employee.id) ? '<span class="doc-flag yes">Yes</span>' : ''}</td>
       <td data-label="Status"><span class="status ${escapeHtml(employee.status || "")}">${escapeHtml(employee.status || "active")}</span></td>
       <td data-label="Actions" class="table-actions">
@@ -3864,7 +3989,7 @@ function renderEmployees() {
         <button class="link-btn danger-text" data-delete-type="employees" data-delete-id="${escapeAttr(employee.id)}" type="button">Delete</button>
       </td>
     </tr>
-  `).join("") || emptyRow(8);
+  `).join("") || emptyRow(9);
 }
 
 function renderAssignments() {
@@ -7839,7 +7964,6 @@ function printDocumentCss() {
 (function finalStatusAssignmentExcelPatch() {
   const INVOICE_STATUSES = [
     { value: "unsent", label: "Unsent" },
-    { value: "awaiting_approval", label: "Awaiting Approval" },
     { value: "approved", label: "Submitted" },
     { value: "paid", label: "Paid" }
   ];
@@ -7848,10 +7972,10 @@ function printDocumentCss() {
     "": "unsent",
     draft: "unsent",
     unsent: "unsent",
-    sent: "awaiting_approval",
-    overdue: "awaiting_approval",
-    "awaiting approval": "awaiting_approval",
-    awaiting_approval: "awaiting_approval",
+    sent: "approved",
+    overdue: "approved",
+    "awaiting approval": "approved",
+    awaiting_approval: "approved",
     approved: "approved",
     paid: "paid",
     cancelled: "unsent"
@@ -8435,9 +8559,9 @@ document.addEventListener("click", (event) => {
     setTimeout(() => {
       document.querySelectorAll('#invoiceForm select[name="status"]').forEach((select) => {
         const current = String(select.value || "").toLowerCase().replace(/ /g, "_") || "unsent";
-        const normalized = ({ draft: "unsent", sent: "awaiting_approval", overdue: "awaiting_approval", cancelled: "unsent" })[current] || current;
-        select.innerHTML = '<option value="unsent">Unsent</option><option value="awaiting_approval">Awaiting Approval</option><option value="approved">Submitted</option><option value="paid">Paid</option>';
-        select.value = ["unsent", "awaiting_approval", "approved", "paid"].includes(normalized) ? normalized : "unsent";
+        const normalized = ({ draft: "unsent", sent: "approved", overdue: "approved", pending: "approved", awaiting_approval: "approved", cancelled: "unsent" })[current] || current;
+        select.innerHTML = '<option value="unsent">Unsent</option><option value="approved">Submitted</option><option value="paid">Paid</option>';
+        select.value = ["unsent", "approved", "paid"].includes(normalized) ? normalized : "unsent";
       });
     }, 50);
   }
@@ -15517,6 +15641,16 @@ This removes it from the job documents list.`)) return;
     invoiceData.poNumber = values.po_number || "";
 
     const html = typeof renderInvoiceHtml === "function" ? renderInvoiceHtml(invoiceData) : "";
+    // The submitted date (summary.submittedDate) follows the status the same
+    // way it does in the job tables, and is kept on any other save.
+    const existingInvoice = values.record_id
+      ? (state?.data?.invoices || []).find((row) => String(row.id || "") === String(values.record_id)) || null
+      : null;
+    const statusHelpers = window.PIMP_invoiceStatus;
+    const changedSummary = statusHelpers ? statusHelpers.summaryForStatusChange(existingInvoice || { status: "unsent" }, values.status || "unsent") : null;
+    const submittedDate = changedSummary
+      ? changedSummary.submittedDate || ""
+      : (statusHelpers?.submittedDateOf(existingInvoice) || "");
     const payload = {
       job_id: values.job_id || null,
       client_id: job?.client_id || null,
@@ -15544,7 +15678,8 @@ This removes it from the job documents list.`)) return;
         sourceCostTrackerId: values.cost_tracker_id || null,
         companyBlock: values.company_block || (typeof defaultCompanyBlock === "function" ? defaultCompanyBlock() : ""),
         wiringBlock: values.wiring_block || (typeof defaultWiringBlock === "function" ? defaultWiringBlock() : ""),
-        poNumber: values.po_number || ""
+        poNumber: values.po_number || "",
+        ...(submittedDate ? { submittedDate } : {})
       },
       html_snapshot: html,
       download_filename: typeof safeFileName === "function" ? safeFileName(`${invoiceNumber}.pdf`) : `${invoiceNumber}.pdf`,
@@ -16440,14 +16575,14 @@ This removes it from the job documents list.`)) return;
 
 
 /* ========================================================================
-   FINAL TIMESHEET WEEK + JOB FOLDERS + EDIT PATCH
+   FINAL TIMESHEET WEEK FOLDERS PATCH
    ------------------------------------------------------------------------
-   - The Saved Timesheets list is a folder tree: one card per work week,
-     and inside it one card per job holding that week's daily sheets and
-     uploaded timesheet PDFs. (Uploads are added by the "TIMESHEETS: WEEKLY
-     PDF UPLOADS" module at the end of this file.)
-   - Edit loads a saved daily sheet back into the timesheet form; saving it
-     replaces the old rows for that same timesheet group.
+   - The Saved Timesheets list is one card per work week holding the
+     timesheet files uploaded for it. (Uploads are added by the
+     "TIMESHEETS: WEEKLY UPLOADS" module at the end of this file.)
+   - Since 2026-11-15 the page has no daily-sheet form and timesheets are not
+     tied to a job. Daily sheets saved with the old form still show in their
+     week, with View / Download / Delete.
    ======================================================================== */
 (function installTimesheetJobFoldersAndEditingPatch() {
   const TIMESHEET_TABLE = "timesheets";
@@ -16608,9 +16743,9 @@ This removes it from the job documents list.`)) return;
     return daily.jobId || `job-number:${daily.jobNumber || "unassigned"}`;
   }
 
-  /* --- Week folders ---------------------------------------------------------
+  /* --- Weeks ----------------------------------------------------------------
      Weeks run Monday–Sunday, so a Saturday or Sunday shift is filed with the
-     work week it follows. A PDF uploaded on this page carries its week in its
+     work week it follows. A file uploaded on this page carries its week in its
      external_id ("timesheet-week:<monday>:..."); any other timesheet file
      (e.g. one uploaded from Job Details) is filed under the week it was
      uploaded, since that is the only date it has. */
@@ -16662,11 +16797,10 @@ This removes it from the job documents list.`)) return;
     return weekStartOf(doc?.created_at || doc?.uploaded_at || doc?.last_synced_at);
   }
 
-  // Opens a week (and one job folder in it), so a just-uploaded file is in view.
-  function openWeekFolders(weekStart, jobId) {
+  // Opens a week folder, so a just-uploaded file is in view.
+  function openWeekFolders(weekStart) {
     if (!weekStart) return;
     expandedFolders.add(`week:${weekStart}`);
-    if (jobId) expandedFolders.add(`week:${weekStart}|${jobId}`);
   }
 
   window.PIMP_timesheetWeeks = { WEEK_UPLOAD_TAG, weekStartOf, weekLabel, openWeekFolders };
@@ -16675,39 +16809,45 @@ This removes it from the job documents list.`)) return;
     return doc?.file_name || doc?.original_file_name || "Uploaded timesheet";
   }
 
-  function newJobFolder(id, seed) {
-    return {
-      id,
-      job: seed.job || null,
-      jobId: seed.jobId || "",
-      jobNumber: seed.jobNumber || "",
-      jobName: seed.jobName || "",
-      customer: seed.customer || "",
-      location: seed.location || "",
-      dailySheets: [],
-      uploads: []
-    };
+  // What kind of file it is, from its name or else its type: "PDF", "JPG", "XLSX"…
+  function fileKind(doc) {
+    const ext = /\.([a-z0-9]{1,6})$/i.exec(uploadName(doc))?.[1];
+    if (ext) return ext.toUpperCase();
+    const mime = String(doc?.mime_type || doc?.file_data_mime_type || "");
+    return mime.includes("/") ? mime.split("/").pop().toUpperCase() : "File";
   }
 
-  // Totals and sort order for a week built from its job folders and job-less
-  // uploads — also used to re-total a week narrowed by search. Sheets run in
-  // calendar order (Mon → Sun) inside their week.
-  function summarizeWeek(week, jobFolders, uploads) {
-    const folders = jobFolders.map((folder) => ({
-      ...folder,
-      dailySheets: [...folder.dailySheets].sort((a, b) => String(a.date || "").localeCompare(String(b.date || ""))),
-      totalHours: folder.dailySheets.reduce((sum, daily) => sum + n(daily.totalHours), 0)
-    })).sort((a, b) => {
-      if (!a.jobNumber !== !b.jobNumber) return a.jobNumber ? -1 : 1; // unassigned last
-      return String(a.jobNumber).localeCompare(String(b.jobNumber), undefined, { numeric: true });
-    });
+  function fileIcon(doc) {
+    const kind = fileKind(doc);
+    if (kind === "PDF") return "📄";
+    if (/^(JPE?G|PNG|GIF|WEBP|HEIC|HEIF|BMP|TIFF?)$/.test(kind)) return "🖼️";
+    if (/^(XLSX?|XLSM|CSV|NUMBERS)$/.test(kind)) return "📊";
+    if (/^(DOCX?|RTF|TXT|PAGES|ODT)$/.test(kind)) return "📝";
+    return "📎";
+  }
+
+  // Files uploaded before 2026-11-15 could be tied to a job; say which.
+  function jobText(jobId, jobNumber = "") {
+    const job = jobId ? findJobSafe(jobId) : null;
+    const label = job?.job_number || job?.job_name || jobNumber;
+    return label ? `Job ${label}` : "";
+  }
+
+  function uploadedTime(doc) {
+    return String(doc?.created_at || doc?.uploaded_at || doc?.last_synced_at || "");
+  }
+
+  /* --- Week folders -----------------------------------------------------------
+     A week holds the timesheet files uploaded for it, newest first. Daily
+     sheets made with the old on-page timesheet form (removed 2026-11-15) still
+     show in the week of their date, so nothing saved before is lost. */
+  function summarizeWeek(week, uploads, dailySheets) {
     return {
       ...week,
-      jobFolders: folders,
-      uploads,
-      sheetCount: folders.reduce((sum, folder) => sum + folder.dailySheets.length, 0),
-      uploadCount: uploads.length + folders.reduce((sum, folder) => sum + folder.uploads.length, 0),
-      totalHours: folders.reduce((sum, folder) => sum + folder.totalHours, 0)
+      uploads: [...uploads].sort((a, b) => uploadedTime(b).localeCompare(uploadedTime(a))),
+      dailySheets: [...dailySheets].sort((a, b) => String(a.date || "").localeCompare(String(b.date || ""))),
+      uploadCount: uploads.length,
+      sheetCount: dailySheets.length
     };
   }
 
@@ -16715,41 +16855,15 @@ This removes it from the job documents list.`)) return;
     const weeks = new Map();
     const weekFor = (weekStart) => {
       const key = weekStart || "undated";
-      if (!weeks.has(key)) weeks.set(key, { id: `week:${key}`, weekStart, jobFolders: new Map(), uploads: [] });
+      if (!weeks.has(key)) weeks.set(key, { id: `week:${key}`, weekStart, uploads: [], dailySheets: [] });
       return weeks.get(key);
     };
-    const jobFolderFor = (week, key, seed) => {
-      if (!week.jobFolders.has(key)) week.jobFolders.set(key, newJobFolder(`${week.id}|${key}`, seed));
-      const folder = week.jobFolders.get(key);
-      ["job", "jobId", "jobNumber", "jobName", "customer", "location"].forEach((field) => {
-        if (!folder[field] && seed[field]) folder[field] = seed[field];
-      });
-      return folder;
-    };
 
-    savedDailyTimesheetGroups().forEach((daily) => {
-      jobFolderFor(weekFor(weekStartOf(daily.date)), jobFolderKey(daily), daily).dailySheets.push(daily);
-    });
-
-    (state.data.documents || []).filter(isTimesheetUpload).forEach((doc) => {
-      const week = weekFor(uploadWeekStart(doc));
-      if (!doc.job_id) {
-        week.uploads.push(doc);
-        return;
-      }
-      const job = findJobSafe(doc.job_id);
-      jobFolderFor(week, doc.job_id, {
-        job,
-        jobId: doc.job_id,
-        jobNumber: job?.job_number,
-        jobName: job?.job_name,
-        customer: job?.company_name,
-        location: job?.location
-      }).uploads.push(doc);
-    });
+    savedDailyTimesheetGroups().forEach((daily) => weekFor(weekStartOf(daily.date)).dailySheets.push(daily));
+    (state.data.documents || []).filter(isTimesheetUpload).forEach((doc) => weekFor(uploadWeekStart(doc)).uploads.push(doc));
 
     return Array.from(weeks.values())
-      .map((week) => summarizeWeek(week, Array.from(week.jobFolders.values()), week.uploads))
+      .map((week) => summarizeWeek(week, week.uploads, week.dailySheets))
       .sort((a, b) => {
         if (!a.weekStart !== !b.weekStart) return a.weekStart ? -1 : 1; // undated last
         return String(b.weekStart).localeCompare(String(a.weekStart));
@@ -16770,43 +16884,28 @@ This removes it from the job documents list.`)) return;
     ].join(" ").toLowerCase();
   }
 
-  function jobFolderSearchText(folder) {
-    return [folder.jobNumber, folder.jobName, folder.customer, folder.location].join(" ").toLowerCase();
+  function uploadSearchText(doc) {
+    return [uploadName(doc), fileKind(doc), jobText(doc.job_id)].join(" ").toLowerCase();
   }
 
-  // Keeps only what matches: a matching week label keeps the whole week, a
-  // matching job keeps its whole folder, otherwise just the matching sheets
-  // and files (with their folders around them).
+  // A matching week label keeps the whole week; otherwise just the matching
+  // files and sheets (in their week).
   function weekMatchingSearch(week, term) {
     if (!term || weekLabel(week.weekStart).toLowerCase().includes(term)) return week;
-    const jobFolders = week.jobFolders.map((folder) => {
-      if (jobFolderSearchText(folder).includes(term)) return folder;
-      return {
-        ...folder,
-        dailySheets: folder.dailySheets.filter((daily) => dailySearchText(daily).includes(term)),
-        uploads: folder.uploads.filter((doc) => uploadName(doc).toLowerCase().includes(term))
-      };
-    }).filter((folder) => folder.dailySheets.length || folder.uploads.length);
-    const uploads = week.uploads.filter((doc) => uploadName(doc).toLowerCase().includes(term));
-    return jobFolders.length || uploads.length ? summarizeWeek(week, jobFolders, uploads) : null;
+    const uploads = week.uploads.filter((doc) => uploadSearchText(doc).includes(term));
+    const dailySheets = week.dailySheets.filter((daily) => dailySearchText(daily).includes(term));
+    return uploads.length || dailySheets.length ? summarizeWeek(week, uploads, dailySheets) : null;
   }
 
   function plural(count, word) {
     return `${cleanNum(count)} ${word}${n(count) === 1 ? "" : "s"}`;
   }
 
-  // "3 sheets · 1 PDF" — whichever of the two a folder actually holds.
-  function contentsText(sheetCount, uploadCount) {
-    const parts = [];
-    if (sheetCount || !uploadCount) parts.push(plural(sheetCount, "sheet"));
-    if (uploadCount) parts.push(plural(uploadCount, "PDF"));
+  // "3 files" or "3 files · 1 daily sheet".
+  function contentsText(uploadCount, sheetCount) {
+    const parts = [plural(uploadCount, "file")];
+    if (sheetCount) parts.push(plural(sheetCount, "daily sheet"));
     return parts.join(" · ");
-  }
-
-  // "008-26, 012-26 +2 more" for the jobs in a week.
-  function listSummary(values, max = 3) {
-    const unique = Array.from(new Set(values.map((value) => String(value || "").trim()).filter(Boolean)));
-    return unique.length > max ? `${unique.slice(0, max).join(", ")} +${unique.length - max} more` : unique.join(", ");
   }
 
   function dayLabel(value) {
@@ -16821,17 +16920,16 @@ This removes it from the job documents list.`)) return;
   }
 
   /* --- Folder cards -----------------------------------------------------------
-     Weeks are cards with a blue title bar; the job folders inside an open week
-     are white cards with a blue edge; an open job lists its sheets and PDFs.
-     A folder's whole title bar is its open/close button. The action buttons
-     sit beside it rather than inside it, so each stays its own button. */
-  function folderHead(folderId, isOpen, { icon, title, subtitle, hours }, actions) {
+     A week is a card with a blue title bar; open, it lists its files. The
+     whole title bar is the open/close button. "Add files" sits beside it
+     rather than inside it, so it stays its own button. */
+  function folderHead(folderId, isOpen, { icon, title, subtitle, count, countLabel }, actions) {
     return `
       <div class="ts-head">
         <button class="ts-toggle" data-toggle-timesheet-folder="${escAttr(folderId)}" aria-expanded="${isOpen ? "true" : "false"}" type="button">
           <span class="ts-icon" aria-hidden="true">${icon}</span>
           <span class="ts-title"><strong>${esc(title)}</strong><small>${esc(subtitle)}</small></span>
-          <span class="ts-hours"><strong>${cleanNum(hours)}</strong><small>${n(hours) === 1 ? "hour" : "hours"}</small></span>
+          <span class="ts-hours"><strong>${cleanNum(count)}</strong><small>${esc(countLabel)}</small></span>
           <span class="ts-chevron" aria-hidden="true"></span>
         </button>
         ${actions ? `<div class="ts-head-actions table-actions">${actions}</div>` : ""}
@@ -16839,15 +16937,16 @@ This removes it from the job documents list.`)) return;
     `;
   }
 
+  // Old daily sheets can be viewed, downloaded or deleted; the form that
+  // edited them is gone.
   function sheetItemHtml(daily) {
-    const details = [plural(daily.employeeCount, "employee"), plural(daily.totalHours, "hour")];
+    const details = [jobText(daily.jobId, daily.jobNumber), plural(daily.employeeCount, "employee"), plural(daily.totalHours, "hour")].filter(Boolean);
     if (daily.ticket) details.push(`Ticket ${daily.ticket}`);
     return `
       <div class="ts-item">
-        <span class="ts-item-icon" aria-hidden="true">📝</span>
-        <span class="ts-item-main"><strong>${esc(dayLabel(daily.date))}</strong><small>${esc(details.join(" · "))}</small></span>
+        <span class="ts-item-icon" aria-hidden="true">🗒️</span>
+        <span class="ts-item-main"><strong>Daily sheet · ${esc(dayLabel(daily.date))}</strong><small>${esc(details.join(" · "))}</small></span>
         <span class="ts-item-actions table-actions">
-          <button class="link-btn" data-edit-timesheet-daily="${escAttr(daily.id)}" type="button">Edit</button>
           <button class="link-btn" data-view-timesheet-daily="${escAttr(daily.id)}" type="button">View</button>
           <button class="link-btn" data-download-timesheet-daily="${escAttr(daily.id)}" type="button">Download</button>
           <button class="link-btn danger-text" data-delete-timesheet-daily="${escAttr(daily.id)}" type="button">Delete</button>
@@ -16859,11 +16958,11 @@ This removes it from the job documents list.`)) return;
   // Open / Download / Delete are the shared uploaded-document handlers.
   function fileItemHtml(doc) {
     const docKey = doc.id || doc.external_id || "";
-    const uploaded = localDay(doc.created_at || doc.uploaded_at || doc.last_synced_at);
-    const details = ["PDF", fileSizeText(doc.file_size), uploaded ? `Uploaded ${dayLabel(isoDay(uploaded))}` : ""].filter(Boolean);
+    const uploaded = localDay(uploadedTime(doc));
+    const details = [fileKind(doc), fileSizeText(doc.file_size), uploaded ? `Uploaded ${dayLabel(isoDay(uploaded))}` : "", jobText(doc.job_id)].filter(Boolean);
     return `
       <div class="ts-item">
-        <span class="ts-item-icon" aria-hidden="true">📄</span>
+        <span class="ts-item-icon" aria-hidden="true">${fileIcon(doc)}</span>
         <span class="ts-item-main"><strong>${esc(uploadName(doc))}</strong><small>${esc(details.join(" · "))}</small></span>
         <span class="ts-item-actions table-actions">
           <button class="link-btn" data-open-uploaded-doc="${escAttr(docKey)}" type="button">Open</button>
@@ -16875,57 +16974,43 @@ This removes it from the job documents list.`)) return;
   }
 
   function itemGroupHtml(label, items) {
-    return items.length ? `<div class="ts-items"><p class="ts-items-label">${esc(label)}</p>${items.join("")}</div>` : "";
-  }
-
-  function jobFolderHtml(folder, week, forceOpen) {
-    const isOpen = forceOpen || expandedFolders.has(folder.id);
-    const title = [folder.jobNumber || "Unassigned job", folder.jobName].filter(Boolean).join(" — ");
-    const subtitle = [folder.customer, folder.location, contentsText(folder.dailySheets.length, folder.uploads.length)].filter(Boolean).join(" · ");
-    const actions = [
-      folder.jobId ? `<button class="link-btn" data-new-timesheet-for-job="${escAttr(folder.jobId)}" type="button">New Sheet</button>` : "",
-      week.weekStart ? `<button class="link-btn" data-upload-timesheet-week="${escAttr(week.weekStart)}" data-upload-timesheet-job="${escAttr(folder.jobId)}" type="button">Upload PDF</button>` : ""
-    ].join("");
-    const body = isOpen ? `
-      <div class="ts-job-body">
-        ${itemGroupHtml(`Daily sheets (${folder.dailySheets.length})`, folder.dailySheets.map(sheetItemHtml))}
-        ${itemGroupHtml(`Uploaded PDFs (${folder.uploads.length})`, folder.uploads.map(fileItemHtml))}
-      </div>
-    ` : "";
-    return `
-      <article class="ts-job${isOpen ? " is-open" : ""}">
-        ${folderHead(folder.id, isOpen, { icon: "📁", title, subtitle, hours: folder.totalHours }, actions)}
-        ${body}
-      </article>
-    `;
+    if (!items.length) return "";
+    return `${label ? `<p class="ts-items-label">${esc(label)}</p>` : ""}${items.join("")}`;
   }
 
   function weekFolderHtml(week, forceOpen) {
     const isOpen = forceOpen || expandedFolders.has(week.id);
-    const jobs = week.jobFolders;
-    const jobNumbers = listSummary(jobs.map((folder) => folder.jobNumber));
-    const subtitle = [
-      jobs.length ? `${plural(jobs.length, "job")}${jobNumbers ? ` (${jobNumbers})` : ""}` : "",
-      contentsText(week.sheetCount, week.uploadCount)
-    ].filter(Boolean).join(" · ");
+    const thisWeek = week.weekStart && week.weekStart === weekStartOf(isoDay(new Date()));
+    const subtitle = [contentsText(week.uploadCount, week.sheetCount), thisWeek ? "This week" : ""].filter(Boolean).join(" · ");
+    const itemCount = week.uploadCount + week.sheetCount;
     const actions = week.weekStart
-      ? `<button class="link-btn" data-upload-timesheet-week="${escAttr(week.weekStart)}" type="button">Upload PDF</button>`
+      ? `<button class="link-btn" data-upload-timesheet-week="${escAttr(week.weekStart)}" type="button">Add files</button>`
       : "";
-    const wholeWeekFiles = week.uploads.length
-      ? `<div class="ts-week-files">${itemGroupHtml(`PDFs for the whole week, no job (${week.uploads.length})`, week.uploads.map(fileItemHtml))}</div>`
-      : "";
-    const body = isOpen
-      ? `<div class="ts-week-body">${jobs.map((folder) => jobFolderHtml(folder, week, forceOpen)).join("")}${wholeWeekFiles}</div>`
-      : "";
+    // Labels only when a week holds both kinds.
+    const both = week.uploadCount && week.sheetCount;
+    const body = isOpen ? `
+      <div class="ts-week-body">
+        <div class="ts-files">
+          ${itemGroupHtml(both ? `Uploaded files (${week.uploadCount})` : "", week.uploads.map(fileItemHtml))}
+          ${itemGroupHtml(both || !week.uploadCount ? `Daily sheets (${week.sheetCount})` : "", week.dailySheets.map(sheetItemHtml))}
+        </div>
+      </div>
+    ` : "";
     return `
-      <section class="ts-week${isOpen ? " is-open" : ""}">
-        ${folderHead(week.id, isOpen, { icon: "🗓️", title: week.weekStart ? `Week of ${weekLabel(week.weekStart)}` : "No date", subtitle, hours: week.totalHours }, actions)}
+      <section class="ts-week${isOpen ? " is-open" : ""}${thisWeek ? " is-this-week" : ""}">
+        ${folderHead(week.id, isOpen, {
+          icon: "🗓️",
+          title: week.weekStart ? `Week of ${weekLabel(week.weekStart)}` : "No date",
+          subtitle,
+          count: itemCount,
+          countLabel: week.sheetCount ? (itemCount === 1 ? "item" : "items") : (itemCount === 1 ? "file" : "files")
+        }, actions)}
         ${body}
       </section>
     `;
   }
 
-  // The newest week starts open so this week's sheets are one click away;
+  // The newest week starts open so this week's files are one click away;
   // after that, weeks stay however the user left them.
   let newestWeekOpened = false;
 
@@ -16943,7 +17028,9 @@ This removes it from the job documents list.`)) return;
 
     const shown = weeks.map((week) => weekMatchingSearch(week, term)).filter(Boolean);
     count.textContent = shown.length;
-    count.title = `${plural(shown.length, "week")} · ${plural(shown.reduce((sum, week) => sum + week.sheetCount, 0), "sheet")} · ${plural(shown.reduce((sum, week) => sum + week.uploadCount, 0), "PDF")}`;
+    const sheets = shown.reduce((sum, week) => sum + week.sheetCount, 0);
+    count.title = [plural(shown.length, "week"), plural(shown.reduce((sum, week) => sum + week.uploadCount, 0), "file"), sheets ? plural(sheets, "daily sheet") : ""]
+      .filter(Boolean).join(" · ");
 
     // Redrawing replaces every folder button; keep keyboard focus on the one
     // that was just used to open or close a folder.
@@ -16951,7 +17038,7 @@ This removes it from the job documents list.`)) return;
 
     // Searching opens every folder that has a match.
     list.innerHTML = shown.map((week) => weekFolderHtml(week, Boolean(term))).join("")
-      || `<p class="ts-empty">${term ? "No timesheets match this search." : "No timesheets yet. Save a daily sheet above, or upload a timesheet PDF for a week."}</p>`;
+      || `<p class="ts-empty">${term ? "No timesheets match this search." : "No timesheets uploaded yet. Pick a week above and add the files."}</p>`;
 
     if (focusedFolder) {
       qsa("[data-toggle-timesheet-folder]", list).find((button) => button.dataset.toggleTimesheetFolder === focusedFolder)?.focus();
@@ -16969,8 +17056,10 @@ This removes it from the job documents list.`)) return;
     qsa(`[name="${name}"]`, timesheetForm).forEach((input) => { input.value = value ?? ""; });
   }
 
+  // The daily-sheet form was removed from the page on 2026-11-15, so these
+  // must not assume it exists (a throw here stopped the rest of app.js).
   function getField(name) {
-    return qs(`[name="${name}"]`, form())?.value || "";
+    return form()?.querySelector(`[name="${name}"]`)?.value || "";
   }
 
   function employeeOptions(selectedId = "") {
@@ -17171,7 +17260,6 @@ This removes it from the job documents list.`)) return;
         <div class="panel-header">
           <h3>Timesheet Preview</h3>
           <div class="action-group">
-            <button class="btn ghost" id="editTimesheetFromPreviewBtn" type="button">Edit</button>
             <button class="btn ghost" id="downloadTimesheetPreviewBtn" type="button">Download PDF</button>
             <button class="btn danger" id="closeTimesheetPreviewBtn" type="button">Close</button>
           </div>
@@ -17183,10 +17271,6 @@ This removes it from the job documents list.`)) return;
     dialog.showModal();
     qs("#closeTimesheetPreviewBtn", dialog)?.addEventListener("click", () => dialog.close());
     qs("#downloadTimesheetPreviewBtn", dialog)?.addEventListener("click", () => downloadPdf(html, fileNameForDaily(daily)));
-    qs("#editTimesheetFromPreviewBtn", dialog)?.addEventListener("click", () => {
-      dialog.close();
-      loadDailyIntoForm(daily.id);
-    });
     dialog.addEventListener("close", () => dialog.remove());
   }
 
@@ -17281,7 +17365,6 @@ This removes it from the job documents list.`)) return;
   }
 
   function bindTimesheetFolderPatch() {
-    setTimesheetSubmitMode(Boolean(getField("timesheet_group_id")));
     try { window.renderTimesheets(); } catch {}
   }
 
@@ -18487,20 +18570,16 @@ This removes it from the job documents list.`)) return;
   function buildJobDetailsMarkup(job) {
     const trackers = (state?.data?.costTrackers || []).filter((row) => row.job_id === job.id);
     const invoices = (state?.data?.invoices || []).filter((row) => row.job_id === job.id);
-    const timesheetGroups = groupTimesheetsForJob(job.id);
     const docs = uploadedDocsForJob(job.id);
     const latestTracker = latestByTime(trackers, ["last_synced_at", "updated_at", "created_at"]);
     const latestInvoice = latestByTime(invoices, ["invoice_date", "last_synced_at", "updated_at", "created_at"]);
     const costDocs = docs.filter((doc) => /cost|tracker|spreadsheet|excel/i.test(`${doc.document_type || ""} ${doc.file_name || doc.original_file_name || ""}`));
     const invoiceDocs = docs.filter((doc) => /invoice/i.test(`${doc.document_type || ""} ${doc.file_name || doc.original_file_name || ""}`));
-    const timesheetDocs = docs.filter((doc) => /timesheet|time sheet/i.test(`${doc.document_type || ""} ${doc.file_name || doc.original_file_name || ""}`));
     const latestCostDoc = costDocs[0];
     const latestInvoiceDoc = invoiceDocs[0];
-    const latestTimesheetDoc = timesheetDocs[0];
 
     const trackerExists = Boolean(latestTracker || latestCostDoc);
     const invoiceExists = Boolean(latestInvoice || latestInvoiceDoc);
-    const timesheetExists = Boolean(timesheetGroups.length || latestTimesheetDoc);
 
     const trackerActions = latestTracker ? `
       <button class="link-btn" data-preview-cost="${safeAttr(latestTracker.id)}" type="button">View</button>
@@ -18520,12 +18599,6 @@ This removes it from the job documents list.`)) return;
       <button class="link-btn" data-open-uploaded-doc="${safeAttr(latestInvoiceDoc.id || latestInvoiceDoc.external_id)}" type="button">Open File</button>
       <button class="link-btn" data-download-uploaded-doc="${safeAttr(latestInvoiceDoc.id || latestInvoiceDoc.external_id)}" type="button">Download File</button>
       <button class="link-btn" data-open-invoice-for-job="${safeAttr(job.id)}" type="button">Create Editable Invoice</button>
-    ` : "");
-
-    const timesheetActions = timesheetGroups.length ? "" : (latestTimesheetDoc ? `
-      <button class="link-btn" data-open-uploaded-doc="${safeAttr(latestTimesheetDoc.id || latestTimesheetDoc.external_id)}" type="button">Open File</button>
-      <button class="link-btn" data-download-uploaded-doc="${safeAttr(latestTimesheetDoc.id || latestTimesheetDoc.external_id)}" type="button">Download File</button>
-      <button class="link-btn" data-doc-guide="timesheets" data-doc-guide-job="${safeAttr(job.id)}" type="button">Create Editable Timesheet</button>
     ` : "");
 
     return `
@@ -18553,16 +18626,28 @@ This removes it from the job documents list.`)) return;
             actions: invoiceActions,
             missingAction: `<button class="link-btn" data-open-invoice-for-job="${safeAttr(job.id)}" type="button">Create Invoice</button>`
           })}
-          ${documentCard({
-            title: "Timesheets",
-            exists: timesheetExists,
-            subtitle: timesheetGroups.length ? `${timesheetGroups.length} saved day${timesheetGroups.length === 1 ? "" : "s"} for this job.` : (latestTimesheetDoc ? `${latestTimesheetDoc.file_name || latestTimesheetDoc.original_file_name || "Uploaded timesheet"} • attached file` : ""),
-            actions: `
-              <button class="link-btn" data-open-job-timesheets="${safeAttr(job.id)}" type="button">Open Timesheets</button>
-              <button class="link-btn" data-doc-guide="timesheets" data-doc-guide-job="${safeAttr(job.id)}" type="button">Add Timesheet</button>
-            `,
-            missingAction: `<button class="link-btn" data-doc-guide="timesheets" data-doc-guide-job="${safeAttr(job.id)}" type="button">Create Timesheet</button>`
-          })}
+          <section class="job-detail-upload-card job-detail-upload-tile">
+            <div class="job-detail-upload-heading">
+              <span class="setup-eyebrow">Add an existing document</span>
+            </div>
+            <form class="job-detail-upload-form job-detail-upload-form-compact" data-job-document-upload="true">
+              <input type="hidden" name="job_id" value="${safeAttr(job.id)}" />
+              <label>
+                Document Type
+                <select name="document_type">
+                  <option value="Job File" selected>Other Job File</option>
+                  <option value="Cost Tracker">Cost Tracker</option>
+                  <option value="Invoice">Invoice</option>
+                  <option value="Timesheet">Timesheet</option>
+                </select>
+              </label>
+              <label class="job-detail-upload-file">
+                <span class="sr-only">Choose File(s)</span>
+                <input name="documents" type="file" multiple required />
+              </label>
+              <button class="btn primary" type="submit">Add to Job</button>
+            </form>
+          </section>
         </div>
 
 ${docs.length ? `
@@ -18573,28 +18658,6 @@ ${docs.length ? `
           ${uploadedFileList(job.id)}
         </section>` : ""}
 
-        <section class="job-detail-upload-card">
-          <div class="job-detail-upload-heading">
-            <span class="setup-eyebrow">Add an existing document</span>
-          </div>
-          <form class="job-detail-upload-form job-detail-upload-form-compact" data-job-document-upload="true">
-            <input type="hidden" name="job_id" value="${safeAttr(job.id)}" />
-            <label>
-              Document Type
-              <select name="document_type">
-                <option value="Job File" selected>Other Job File</option>
-                <option value="Cost Tracker">Cost Tracker</option>
-                <option value="Invoice">Invoice</option>
-                <option value="Timesheet">Timesheet</option>
-              </select>
-            </label>
-            <label class="wide">
-              Choose File(s)
-              <input name="documents" type="file" multiple required />
-            </label>
-            <button class="btn primary" type="submit">Add to Job</button>
-          </form>
-        </section>
       </section>
     `;
   }
@@ -18612,7 +18675,7 @@ ${docs.length ? `
           <div>
             <p class="eyebrow">Job Details</p>
             <h3 id="jobDetailsModalTitle">Job Details</h3>
-            <p class="tiny">Manage this job’s cost tracker, invoice, timesheets, and uploaded files.</p>
+            <p class="tiny">Manage this job’s cost tracker, invoice, and uploaded files.</p>
           </div>
           <button class="icon-btn job-details-modal-close" type="button" aria-label="Close job details window">×</button>
         </div>
@@ -22888,7 +22951,6 @@ ${docs.length ? `
 (function installInvoiceStatusAndReturnRefreshPatch() {
   const INVOICE_STATUS_CHOICES_FINAL = [
     { value: "unsent", label: "Unsent" },
-    { value: "awaiting_approval", label: "Awaiting Approval" },
     { value: "approved", label: "Submitted" },
     { value: "paid", label: "Paid" }
   ];
@@ -22897,11 +22959,11 @@ ${docs.length ? `
     "": "unsent",
     draft: "unsent",
     unsent: "unsent",
-    sent: "awaiting_approval",
-    overdue: "awaiting_approval",
-    awaitingapproval: "awaiting_approval",
-    awaiting_approval: "awaiting_approval",
-    "awaiting approval": "awaiting_approval",
+    sent: "approved",
+    overdue: "approved",
+    awaitingapproval: "approved",
+    awaiting_approval: "approved",
+    "awaiting approval": "approved",
     approved: "approved",
     paid: "paid",
     cancelled: "unsent",
@@ -23221,16 +23283,23 @@ ${docs.length ? `
     return "";
   }
 
+  // This runs from an observer on the whole page, so it writes only what is
+  // still wrong. Setting a button's text to the same "Edit" replaces its text
+  // node, which is a DOM change: it retriggered this observer (and, through
+  // other observers, the invoice layout code) about 160 times a second for
+  // as long as the page stayed open after a job's details had been opened.
   function cleanupJobDetailsLabels(root = document) {
     qsa("#jobDetailsModalBody .job-details-counts", root).forEach((node) => node.remove());
 
-    qsa('#jobDetailsModalBody [data-edit-cost]', root).forEach((button) => { button.textContent = "Edit"; });
-    qsa('#jobDetailsModalBody [data-edit-invoice]', root).forEach((button) => { button.textContent = "Edit"; });
+    const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+    qsa('#jobDetailsModalBody [data-edit-cost]', root).forEach((button) => setText(button, "Edit"));
+    qsa('#jobDetailsModalBody [data-edit-invoice]', root).forEach((button) => setText(button, "Edit"));
 
     qsa('#jobDetailsModalBody .job-details-folder-toggle-btn, #jobDetailsModalBody [data-job-details-folder-toggle-v2], #jobDetailsModalBody [data-job-details-folder-toggle-button]', root).forEach((button) => {
       const expanded = button.getAttribute("aria-expanded") === "true" || button.classList.contains("is-open");
-      button.textContent = expanded ? "Close timesheets" : "Open timesheets";
-      button.title = expanded ? "Close timesheets" : "Open timesheets";
+      const label = expanded ? "Close timesheets" : "Open timesheets";
+      setText(button, label);
+      if (button.title !== label) button.title = label;
     });
 
     qsa("#jobDetailsModalBody .document-status-card, #jobDetailsModalBody .job-document-status-card, #jobDetailsModalBody article", root).forEach((card) => {
@@ -23434,12 +23503,19 @@ ${docs.length ? `
     return Array.from((root || document).querySelectorAll(selector));
   }
 
+  // Forms that already got the "Other Job File" default. Setting it on every
+  // pass undid the type a user had just picked whenever anything on the page
+  // changed. A WeakSet, not a data attribute, so marking a form is no DOM change.
+  const defaultedUploadForms = new WeakSet();
+
+  // Runs from an observer on the whole page: it writes only what is still
+  // wrong, since even re-adding a class it already has counts as a DOM change.
   function normalizeUploadSections(root = document) {
     const body = document.querySelector("#jobDetailsModalBody") || root;
     if (!body) return;
 
     qsa(".job-detail-upload-card", body).forEach((card) => {
-      card.classList.add("job-detail-upload-card-compact");
+      if (!card.classList.contains("job-detail-upload-card-compact")) card.classList.add("job-detail-upload-card-compact");
       qsa("h5, p", card).forEach((node) => node.remove());
 
       let heading = card.querySelector(".job-detail-upload-heading");
@@ -23453,7 +23529,7 @@ ${docs.length ? `
     });
 
     qsa('[data-job-document-upload]', body).forEach((form) => {
-      form.classList.add("job-detail-upload-form-compact");
+      if (!form.classList.contains("job-detail-upload-form-compact")) form.classList.add("job-detail-upload-form-compact");
       const select = form.querySelector('[name="document_type"]');
       if (select) {
         const choices = [
@@ -23467,10 +23543,14 @@ ${docs.length ? `
         if (currentValues.join("|") !== desiredValues.join("|")) {
           select.innerHTML = choices.map(([value, label], index) => `<option value="${value}"${index === 0 ? " selected" : ""}>${label}</option>`).join("");
         }
-        select.value = "Job File";
+        if (!defaultedUploadForms.has(form)) {
+          defaultedUploadForms.add(form);
+          select.value = "Job File";
+        }
       }
       const file = form.querySelector('input[type="file"]');
-      if (file) file.setAttribute("accept", ".xlsx,.xls,.xlsm,.pdf,.doc,.docx,.csv,.png,.jpg,.jpeg,.webp,.txt");
+      const accept = ".xlsx,.xls,.xlsm,.pdf,.doc,.docx,.csv,.png,.jpg,.jpeg,.webp,.txt";
+      if (file && file.getAttribute("accept") !== accept) file.setAttribute("accept", accept);
     });
   }
 
@@ -25372,7 +25452,7 @@ ${docs.length ? `
   function normalizeDashboardHeader() {
     const headerRow = qs(".dashboard-active-jobs-table thead tr");
     if (!headerRow) return;
-    headerRow.innerHTML = ["Job", "Client", "Schedule", "Invoice Status", "Rate Total", "Actions"]
+    headerRow.innerHTML = ["Job", "Client", "Submitted / Due", "Invoice Status", "Rate Total", "Actions"]
       .map((label) => `<th>${html(label)}</th>`)
       .join("");
   }
@@ -25499,7 +25579,7 @@ ${docs.length ? `
 
   function normalizeInvoiceStatus(status) {
     const value = String(status || "unsent").toLowerCase().trim().replace(/[\s-]+/g, "_");
-    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "draft"].includes(value)) return "awaiting_approval";
+    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue"].includes(value)) return "approved";
     if (["approved", "approve"].includes(value)) return "approved";
     if (["paid"].includes(value)) return "paid";
     return "unsent";
@@ -25517,7 +25597,7 @@ ${docs.length ? `
 
   function invoiceStatusOptions(current) {
     const value = normalizeInvoiceStatus(current);
-    return ["unsent", "awaiting_approval", "approved", "paid"]
+    return ["unsent", "approved", "paid"]
       .map((optionValue) => `<option value="${optionValue}"${optionValue === value ? " selected" : ""}>${invoiceStatusLabel(optionValue)}</option>`)
       .join("");
   }
@@ -25587,7 +25667,7 @@ ${docs.length ? `
   function normalizeDashboardHeader() {
     const headerRow = qs(".dashboard-active-jobs-table thead tr");
     if (!headerRow) return;
-    headerRow.innerHTML = ["Job", "Client", "Schedule", "Invoice Status", "Rate Total", "Actions"]
+    headerRow.innerHTML = ["Job", "Client", "Submitted / Due", "Invoice Status", "Rate Total", "Actions"]
       .map((label) => `<th>${text(label)}</th>`)
       .join("");
   }
@@ -25826,7 +25906,7 @@ ${docs.length ? `
 
   function normalizeInvoiceStatus(status) {
     const value = String(status || "unsent").toLowerCase().trim().replace(/[\s-]+/g, "_");
-    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "draft"].includes(value)) return "awaiting_approval";
+    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue"].includes(value)) return "approved";
     if (["approved", "approve"].includes(value)) return "approved";
     if (["paid"].includes(value)) return "paid";
     return "unsent";
@@ -25853,7 +25933,7 @@ ${docs.length ? `
 
   function invoiceStatusOptions(current) {
     const selected = normalizeInvoiceStatus(current);
-    return ["unsent", "awaiting_approval", "approved", "paid"]
+    return ["unsent", "approved", "paid"]
       .map((value) => `<option value="${value}"${value === selected ? " selected" : ""}>${invoiceStatusLabel(value)}</option>`)
       .join("");
   }
@@ -25949,7 +26029,7 @@ ${docs.length ? `
   function normalizeDashboardHeaderFinal() {
     const headerRow = qs(".dashboard-active-jobs-table thead tr");
     if (!headerRow) return;
-    headerRow.innerHTML = ["Job", "Client", "Schedule", "Invoice Status", "Rate Total", "Actions"]
+    headerRow.innerHTML = ["Job", "Client", "Submitted / Due", "Invoice Status", "Rate Total", "Actions"]
       .map((label) => `<th>${esc(label)}</th>`)
       .join("");
   }
@@ -26155,7 +26235,7 @@ ${docs.length ? `
 
   function normalizeInvoiceStatus(status) {
     const value = String(status || "unsent").toLowerCase().trim().replace(/[\s-]+/g, "_");
-    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "draft"].includes(value)) return "awaiting_approval";
+    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue"].includes(value)) return "approved";
     if (["approved", "approve"].includes(value)) return "approved";
     if (["paid"].includes(value)) return "paid";
     return "unsent";
@@ -26172,7 +26252,7 @@ ${docs.length ? `
 
   function invoiceStatusOptions(selected) {
     const current = normalizeInvoiceStatus(selected);
-    return ["unsent", "awaiting_approval", "approved", "paid"]
+    return ["unsent", "approved", "paid"]
       .map((value) => `<option value="${value}"${value === current ? " selected" : ""}>${invoiceStatusLabel(value)}</option>`)
       .join("");
   }
@@ -26260,7 +26340,7 @@ ${docs.length ? `
   function normalizeDashboardHeader() {
     const headerRow = qs(".dashboard-active-jobs-table thead tr");
     if (!headerRow) return;
-    headerRow.innerHTML = ["Job", "Client", "Schedule", "Invoice Status", "Rate Total", "Actions"]
+    headerRow.innerHTML = ["Job", "Client", "Submitted / Due", "Invoice Status", "Rate Total", "Actions"]
       .map((label) => `<th>${esc(label)}</th>`)
       .join("");
   }
@@ -26541,9 +26621,10 @@ ${docs.length ? `
   }
 
   function normalizeInvoiceStatus(status) {
+    if (window.PIMP_invoiceStatus) return window.PIMP_invoiceStatus.normalize(status);
     const value = String(status || "unsent").toLowerCase().trim().replace(/[\s-]+/g, "_");
-    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "draft"].includes(value)) return "awaiting_approval";
-    if (["approved", "approve"].includes(value)) return "approved";
+    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue"].includes(value)) return "approved";
+    if (["approved", "approve", "submitted"].includes(value)) return "approved";
     if (value === "paid") return "paid";
     return "unsent";
   }
@@ -26551,7 +26632,6 @@ ${docs.length ? `
   function invoiceStatusLabel(status) {
     return {
       unsent: "Unsent",
-      awaiting_approval: "Awaiting Approval",
       approved: "Submitted",
       paid: "Paid"
     }[normalizeInvoiceStatus(status)] || "Unsent";
@@ -26559,9 +26639,26 @@ ${docs.length ? `
 
   function invoiceStatusOptions(current) {
     const selected = normalizeInvoiceStatus(current);
-    return ["unsent", "awaiting_approval", "approved", "paid"]
+    return ["unsent", "approved", "paid"]
       .map((value) => `<option value="${value}"${value === selected ? " selected" : ""}>${invoiceStatusLabel(value)}</option>`)
       .join("");
+  }
+
+  // "Submitted / Due" column: the day the invoice was marked Submitted and the
+  // due date from the company's payment terms (see PIMP_invoiceStatus.dueInfo).
+  function submittedMarkup(invoice, job) {
+    const date = window.PIMP_invoiceStatus?.submittedDateOf(invoice) || "";
+    if (!invoice || normalizeInvoiceStatus(invoice.status) === "unsent") {
+      return `<span class="job-date-range oj-submitted-none">—</span><span class="job-workday-count">Not submitted</span>`;
+    }
+    if (!date) {
+      return `<span class="job-date-range oj-submitted-none" title="Submitted before submitted dates were recorded">—</span><span class="job-workday-count">Date not recorded</span>`;
+    }
+    const info = window.PIMP_invoiceStatus?.dueInfo(invoice, job) || { due: "" };
+    const due = info.due
+      ? `<span class="job-workday-count oj-due" title="${attr(`Terms ${info.days} day${info.days === 1 ? "" : "s"} (${info.company.company_name}: ${info.terms})`)}">Due ${html(dateLabel(info.due))}</span>`
+      : `<span class="job-workday-count oj-due oj-due-missing" title="${attr(info.company ? `${info.company.company_name} has no payment terms on the Companies page.` : "This job's company isn't on the Companies page.")}">No terms on file</span>`;
+    return `<span class="job-date-range" title="Submitted">${html(dateLabel(date))}</span>${due}`;
   }
 
   // Which invoice decides a job's page is defined once, by the Open Jobs
@@ -26744,7 +26841,7 @@ ${docs.length ? `
   function normalizeDashboardHeader() {
     const headerRow = qs(".dashboard-active-jobs-table thead tr");
     if (!headerRow) return;
-    headerRow.innerHTML = ["Job", "Client", "Schedule", "Invoice Status", "Rate Total", "Actions"]
+    headerRow.innerHTML = ["Job", "Client", "Submitted / Due", "Invoice Status", "Rate Total", "Actions"]
       .map((label) => `<th>${html(label)}</th>`)
       .join("");
   }
@@ -26757,7 +26854,7 @@ ${docs.length ? `
     // Reuse the Open Jobs condensed table styling so Closed Jobs looks identical,
     // just without the Actions column.
     table.classList.add("dashboard-active-jobs-table");
-    headerRow.innerHTML = ["Job", "Client", "Schedule", "Invoice Status", "Rate Total", "Actions"]
+    headerRow.innerHTML = ["Job", "Client", "Submitted / Due", "Invoice Status", "Rate Total", "Actions"]
       .map((label) => `<th>${html(label)}</th>`)
       .join("");
   }
@@ -26824,7 +26921,7 @@ ${docs.length ? `
             <strong class="oj-company">${html(job.company_name || "-")}</strong>
             <span class="oj-location">${html(job.location || "—")}</span>
           </td>
-          <td data-label="Schedule" class="oj-schedule-cell">${jobDateMarkup(job)}</td>
+          <td data-label="Submitted / Due" class="oj-schedule-cell oj-submitted-cell">${submittedMarkup(invoice, job)}</td>
           <td data-label="Invoice Status" class="dashboard-invoice-status-cell oj-status-cell job-status-cell">${invoiceStatusControl(invoice, title, "closed-jobs")}</td>
           <td data-label="Rate Total" class="dashboard-rate-total-cell oj-rate-cell"><strong>${tracker ? html(moneyLabel(rateTotalForTracker(tracker))) : "—"}</strong></td>
         </tr>
@@ -29006,7 +29103,7 @@ ${docs.length ? `
 
   function normalizeInvoiceStatus(status) {
     const value = String(status || "unsent").toLowerCase().trim().replace(/[\s-]+/g, "_");
-    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue", "draft"].includes(value)) return "awaiting_approval";
+    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue"].includes(value)) return "approved";
     if (["approved", "approve", "submitted", "submit"].includes(value)) return "approved";
     if (value === "paid") return "paid";
     return "unsent";
@@ -29023,7 +29120,7 @@ ${docs.length ? `
 
   function invoiceStatusOptions(current) {
     const selected = normalizeInvoiceStatus(current);
-    return ["unsent", "awaiting_approval", "approved", "paid"]
+    return ["unsent", "approved", "paid"]
       .map((value) => `<option value="${value}"${value === selected ? " selected" : ""}>${invoiceStatusLabel(value)}</option>`)
       .join("");
   }
@@ -29140,9 +29237,9 @@ ${docs.length ? `
   function submittedLabelForStatus(value) {
     const normalized = normalizeStatusText(value);
     if (["approved", "approve", "submitted", "submit"].includes(normalized)) return "Submitted";
-    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue", "draft"].includes(normalized)) return "Awaiting Approval";
+    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue"].includes(normalized)) return "Submitted";
     if (normalized === "paid") return "Paid";
-    if (normalized === "unsent" || normalized === "no_invoice" || normalized === "none") return "Unsent";
+    if (normalized === "unsent" || normalized === "draft" || normalized === "no_invoice" || normalized === "none") return "Unsent";
     return value ? String(value) : "Unsent";
   }
 
@@ -31346,18 +31443,19 @@ function on(selector, eventName, handler) {
     return Number.isFinite(parsed) ? parsed : 0;
   }
 
+  // One rule for every page (window.PIMP_invoiceStatus, top of this file):
+  // Unsent, Submitted ("approved") and Paid.
   function normalizeInvoiceStatus(value) {
+    if (window.PIMP_invoiceStatus) return window.PIMP_invoiceStatus.normalize(value);
     const raw = clean(value).toLowerCase().replace(/[\s-]+/g, "_");
     if (raw === "paid") return "paid";
-    if (["approved", "approve", "submitted", "submit"].includes(raw)) return "approved";
-    if (["awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue", "draft"].includes(raw)) return "awaiting_approval";
+    if (["approved", "approve", "submitted", "submit", "awaiting_approval", "awaitingapproval", "awaiting", "pending", "sent", "overdue"].includes(raw)) return "approved";
     return "unsent";
   }
 
   function invoiceStatusLabel(value) {
     const status = normalizeInvoiceStatus(value);
     if (status === "approved") return "Submitted";
-    if (status === "awaiting_approval") return "Awaiting Approval";
     if (status === "paid") return "Paid";
     return "Unsent";
   }
@@ -31371,7 +31469,6 @@ function on(selector, eventName, handler) {
     const selected = normalizeInvoiceStatus(selectedStatus);
     return [
       ["unsent", "Unsent"],
-      ["awaiting_approval", "Awaiting Approval"],
       ["approved", "Submitted"],
       ["paid", "Paid"]
     ].map(([value, label]) => `<option value="${value}"${value === selected ? " selected" : ""}>${label}</option>`).join("");
@@ -31478,11 +31575,49 @@ function on(selector, eventName, handler) {
     `;
   }
 
-  function jobDateMarkup(job) {
-    const range = jobDateRange(job) || "-";
-    const days = workdaysForJob(job);
-    const daysText = days ? `${days} workday${num(days) === 1 ? "" : "s"}` : "Auto-calculated";
-    return `<span class="job-date-range">${esc(range)}</span><span class="job-workday-count">${esc(daysText)}</span>`;
+  /* "Submitted / Due" column (it replaced Schedule on 2026-11-15): the day
+     the job's invoice was marked Submitted and, under it, the due date: that
+     day plus the payment terms of the job's company (PIMP_invoiceStatus.dueInfo).
+     A due date already gone by shows as Past due. */
+  function submittedDateOf(invoice) {
+    return window.PIMP_invoiceStatus?.submittedDateOf(invoice) || "";
+  }
+
+  function daysSince(isoDay) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDay || "");
+    if (!match) return null;
+    const then = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    return Math.round((today - then) / 86400000);
+  }
+
+  function dueChip(info, status) {
+    if (!info.due) {
+      const why = info.company
+        ? `${info.company.company_name} has no payment terms on the Companies page, so the due date can't be worked out.`
+        : "This job's company isn't on the Companies page, so its payment terms aren't known.";
+      return `<span class="job-workday-count oj-due oj-due-missing" title="${attr(why)}">No terms on file</span>`;
+    }
+    const terms = `${info.days} day${info.days === 1 ? "" : "s"} (${info.company.company_name}: ${info.terms})`;
+    const late = status === "paid" ? 0 : daysSince(info.due);
+    if (late > 0) {
+      return `<span class="job-workday-count oj-due is-overdue" title="${attr(`${late} day${late === 1 ? "" : "s"} past due · terms ${terms}`)}">Past due ${esc(displayDate(info.due))}</span>`;
+    }
+    return `<span class="job-workday-count oj-due" title="${attr(`Terms ${terms}`)}">Due ${esc(displayDate(info.due))}</span>`;
+  }
+
+  function submittedMarkup(invoice, job) {
+    const status = normalizeInvoiceStatus(invoice?.status);
+    const date = submittedDateOf(invoice);
+    if (!invoice || status === "unsent") {
+      return `<span class="job-date-range oj-submitted-none">—</span><span class="job-workday-count">Not submitted</span>`;
+    }
+    if (!date) {
+      return `<span class="job-date-range oj-submitted-none" title="Submitted before submitted dates were recorded">—</span><span class="job-workday-count">Date not recorded</span>`;
+    }
+    const info = window.PIMP_invoiceStatus?.dueInfo(invoice, job) || { submitted: date, due: "" };
+    return `<span class="job-date-range" title="Submitted">${esc(displayDate(date))}</span>${dueChip(info, status)}`;
   }
 
   function renderJobRow(job) {
@@ -31508,7 +31643,7 @@ function on(selector, eventName, handler) {
           <strong class="oj-company">${esc(job.company_name || "-")}</strong>
           <span class="oj-location">${esc(job.location || "—")}</span>
         </td>
-        <td data-label="Schedule" class="oj-schedule-cell">${jobDateMarkup(job)}</td>
+        <td data-label="Submitted / Due" class="oj-schedule-cell oj-submitted-cell">${submittedMarkup(invoice, job)}</td>
         <td data-label="Invoice Status" class="dashboard-invoice-status-cell oj-status-cell">${invoiceStatusControl(invoice, title)}</td>
         <td data-label="Rate Total" class="dashboard-rate-total-cell oj-rate-cell"><strong>${tracker ? esc(moneyLabel(rateTotalForTracker(tracker))) : "—"}</strong></td>
         <td data-label="Actions" class="dashboard-actions-cell oj-actions-cell"><div class="dashboard-actions-inline"><button class="link-btn job-table-action edit" data-dashboard-edit-job="${attr(job.id)}" type="button">Edit</button><button class="link-btn job-table-action delete danger-text" data-dashboard-delete-job="${attr(job.id)}" type="button">Delete</button></div></td>
@@ -31526,7 +31661,7 @@ function on(selector, eventName, handler) {
 
   let renderingStableOpenJobs = false;
 
-  const OPEN_JOBS_HEADER_LABELS = ["Job", "Client", "Schedule", "Invoice Status", "Rate Total", "Actions"];
+  const OPEN_JOBS_HEADER_LABELS = ["Job", "Client", "Submitted / Due", "Invoice Status", "Rate Total", "Actions"];
   function normalizeOpenJobsHeader() {
     const headerRow = qs(".dashboard-active-jobs-table thead tr");
     if (!headerRow) return;
@@ -31552,7 +31687,7 @@ function on(selector, eventName, handler) {
         if (!term) return true;
         const invoice = latestInvoiceForJob(job.id);
         const tracker = latestCostTrackerForJob(job.id);
-        return [job.job_number, job.job_name, job.company_name, job.location, invoiceStatusLabel(invoice?.status), invoice?.invoice_number, tracker ? "cost tracker" : "", uniqueDailyTimesheets(job.id) ? "timesheets" : ""].join(" ").toLowerCase().includes(term);
+        return [job.job_number, job.job_name, job.company_name, job.location, invoiceStatusLabel(invoice?.status), invoice?.invoice_number, displayDate(submittedDateOf(invoice)), displayDate(window.PIMP_invoiceStatus?.dueInfo(invoice, job).due), tracker ? "cost tracker" : "", uniqueDailyTimesheets(job.id) ? "timesheets" : ""].join(" ").toLowerCase().includes(term);
       };
 
       // Single pass: compute each job's invoice-status section once (it used to
@@ -31579,7 +31714,7 @@ function on(selector, eventName, handler) {
         pieces.push(needsInvoice.map(renderJobRow).join(""));
       }
       if (review.length) {
-        pieces.push(sectionHeader("Awaiting Approval / Submitted", review.length, sectionRateTotal(review)));
+        pieces.push(sectionHeader("Submitted", review.length, sectionRateTotal(review)));
         pieces.push(review.map(renderJobRow).join(""));
       }
       tbody.innerHTML = pieces.join("") || `<tr><td colspan="6" class="muted">${window.PIMP_DATA_LOADED ? "No open jobs found." : "Loading open jobs…"}</td></tr>`;
@@ -31983,6 +32118,356 @@ function on(selector, eventName, handler) {
     return (state.data.expenses || []).find((row) => String(row.id) === String(id)) || null;
   }
 
+  /* --- Payroll pay calculator ------------------------------------------------
+     With the Payroll category, the Vendor box gives way to an Employee picker
+     and a calculator appears: optional job, hours and per diem days. The pay
+     rate and per diem rate are not typed here: they come from the employee's
+     record on the Employees page (shown read-only, with a button to open the
+     employee when one is missing). Pay = hours × pay rate + days × per diem
+     rate, and it fills Amount, which stays read-only while hours or days are
+     filled.
+
+     The expenses table has no columns for these, so they are saved as text:
+     Vendor is the employee's name, and the note's first line is the breakdown,
+       "Job 008-26 · 40 hrs @ $32.00/hr + 3 per diem days @ $125.00/day"
+     followed by anything typed in Note. Editing the expense reads the line
+     back and keeps the rates it was saved with, so reopening an old expense
+     after a raise doesn't reprice it. Picking an employee again (or another
+     one) takes the rates from the Employees page. */
+  const SAVED_OPTION = "__saved__";
+  const PAYROLL_INPUTS = ["payroll_hours", "payroll_per_diem_days"];
+  const round2 = (value) => Math.round(value * 100) / 100;
+  const round3 = (value) => Math.round(value * 1000) / 1000;
+
+  function payrollField(form, name) {
+    return form?.querySelector(`[name="${name}"]`) || null;
+  }
+
+  function findEmployeeRow(id) {
+    if (!id || id === SAVED_OPTION) return null;
+    return (state.data.employees || []).find((row) => String(row.id) === String(id)) || null;
+  }
+
+  function employeeLabel(employee) {
+    return String(employee?.full_name || employee?.email || "Unnamed employee").trim();
+  }
+
+  // The job as the breakdown names it: its number, or its name if it has none.
+  function payrollJobToken(job) {
+    return String(job?.job_number || job?.job_name || "").trim();
+  }
+
+  // A typed hour or day amount. Blank or unreadable = null.
+  function payrollNumber(value) {
+    const text = String(value ?? "").replace(/,/g, "").trim();
+    if (!text) return null;
+    const parsed = Number(text);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  }
+
+  // A rate from an employee record: null when not set (blank or 0).
+  function recordRate(value) {
+    if (value == null || value === "") return null;
+    const rate = round3(number(value));
+    return rate > 0 ? rate : null;
+  }
+
+  // 40, 7.5, 0.25: no trailing zeros.
+  const countText = (value) => String(round2(value));
+  // $32.00, or $24.125 when a rate has tenths of a cent.
+  const rateText = (value) =>
+    `$${Number(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 3 })}`;
+
+  function isPayrollForm(form) {
+    return String(payrollField(form, "category")?.value || "").toLowerCase() === "payroll";
+  }
+
+  // Rates an edited expense was saved with, kept on the calculator element
+  // until a different employee is picked or the form is reset.
+  function savedRates(form) {
+    return form?.querySelector("#payrollCalc")?.dataset || {};
+  }
+
+  function clearSavedRates(form) {
+    const data = savedRates(form);
+    delete data.savedFor;
+    delete data.savedPayRate;
+    delete data.savedPerDiemRate;
+  }
+
+  function readPayroll(form) {
+    const employeeSelect = payrollField(form, "payroll_employee_id");
+    const jobSelect = payrollField(form, "payroll_job_id");
+    const employeeId = employeeSelect?.value || "";
+    const employee = findEmployeeRow(employeeId);
+    const employeeName = employee
+      ? employeeLabel(employee)
+      : employeeId === SAVED_OPTION ? String(employeeSelect.selectedOptions?.[0]?.dataset.savedName || "").trim() : "";
+    const jobId = jobSelect?.value || "";
+    const job = jobId && jobId !== SAVED_OPTION
+      ? (state.data.jobs || []).find((row) => String(row.id) === String(jobId)) || null
+      : null;
+    const jobToken = job
+      ? payrollJobToken(job)
+      : jobId === SAVED_OPTION ? String(jobSelect.selectedOptions?.[0]?.dataset.savedToken || "").trim() : "";
+
+    // Rates: the employee's record, unless this expense was saved with its own.
+    const saved = savedRates(form);
+    const useSaved = Boolean(employeeId) && saved.savedFor === employeeId;
+    const currentPayRate = recordRate(employee?.pay_rate);
+    const currentPerDiemRate = recordRate(employee?.per_diem_rate);
+    const payRateSaved = useSaved && Boolean(saved.savedPayRate);
+    const perDiemRateSaved = useSaved && Boolean(saved.savedPerDiemRate);
+    const payRate = (payRateSaved ? Number(saved.savedPayRate) : currentPayRate) || 0;
+    const perDiemRate = (perDiemRateSaved ? Number(saved.savedPerDiemRate) : currentPerDiemRate) || 0;
+
+    const typed = (name) => String(payrollField(form, name)?.value || "").trim();
+    const hours = round2(payrollNumber(typed("payroll_hours")) || 0);
+    const days = round2(payrollNumber(typed("payroll_per_diem_days")) || 0);
+    return {
+      employee,
+      employeeName,
+      jobToken,
+      hours,
+      days,
+      payRate,
+      perDiemRate,
+      payRateSaved,
+      perDiemRateSaved,
+      currentPayRate,
+      currentPerDiemRate,
+      hoursPay: round2(hours * payRate),
+      perDiemPay: round2(days * perDiemRate),
+      total: round2(hours * payRate + days * perDiemRate),
+      // Anything typed in Hours or Per Diem Days puts the calculator in charge of Amount.
+      used: Boolean(typed("payroll_hours") || typed("payroll_per_diem_days"))
+    };
+  }
+
+  // What stops a payroll expense from saving, or "".
+  function payrollProblem(calc) {
+    if (!calc.used) return "";
+    if (!calc.employeeName) return "Choose the employee this pay is for.";
+    if (!calc.hours && !calc.days) return "Enter the hours or per diem days worked.";
+    const missing = [];
+    if (calc.hours && !calc.payRate) missing.push("pay rate");
+    if (calc.days && !calc.perDiemRate) missing.push("per diem rate");
+    if (!missing.length) return "";
+    return calc.employee
+      ? `${calc.employeeName} has no ${missing.join(" or ")} on the Employees page. Add it there, then save this expense.`
+      : `This expense has no saved ${missing.join(" or ")} for ${calc.employeeName}.`;
+  }
+
+  function payrollBreakdown(calc) {
+    const parts = [];
+    if (calc.hours) parts.push(`${countText(calc.hours)} ${calc.hours === 1 ? "hr" : "hrs"} @ ${rateText(calc.payRate)}/hr`);
+    if (calc.days) parts.push(`${countText(calc.days)} per diem ${calc.days === 1 ? "day" : "days"} @ ${rateText(calc.perDiemRate)}/day`);
+    if (!parts.length) return "";
+    return `${calc.jobToken ? `Job ${calc.jobToken} · ` : ""}${parts.join(" + ")}`;
+  }
+
+  const PAYROLL_BREAKDOWN_RE = /^(?:Job (.+?) · )?(?:([\d.,]+) hrs? @ \$([\d.,]+)\/hr)?(?: \+ )?(?:([\d.,]+) per diem days? @ \$([\d.,]+)\/day)?$/;
+
+  // A saved note back into its parts, or null when its first line is not a breakdown.
+  function parsePayrollNote(note) {
+    const text = String(note || "");
+    const newline = text.indexOf("\n");
+    const firstLine = (newline === -1 ? text : text.slice(0, newline)).trim();
+    const match = PAYROLL_BREAKDOWN_RE.exec(firstLine);
+    if (!match || (!match[2] && !match[4])) return null;
+    const toNumber = (value) => (value ? Number(value.replace(/,/g, "")) || 0 : 0);
+    return {
+      jobToken: match[1] || "",
+      hours: toNumber(match[2]),
+      payRate: toNumber(match[3]),
+      days: toNumber(match[4]),
+      perDiemRate: toNumber(match[5]),
+      rest: newline === -1 ? "" : text.slice(newline + 1).trim()
+    };
+  }
+
+  // A name or job kept on a saved expense that no longer matches a record.
+  function setSavedOption(select, label, data) {
+    if (!select) return;
+    let option = select.querySelector(`option[value="${SAVED_OPTION}"]`);
+    if (!option) {
+      option = document.createElement("option");
+      option.value = SAVED_OPTION;
+      select.insertBefore(option, select.options[1] || null);
+    }
+    option.textContent = label;
+    Object.assign(option.dataset, data);
+    select.value = SAVED_OPTION;
+  }
+
+  function clearSavedOptions(form) {
+    form?.querySelectorAll(`#payrollCalc option[value="${SAVED_OPTION}"], .payroll-employee-field option[value="${SAVED_OPTION}"]`)
+      .forEach((option) => option.remove());
+  }
+
+  // Rebuilds the employee and job lists when the data behind them changed.
+  // Inactive employees are left out unless one is already picked.
+  function refreshPayrollOptions(form) {
+    const fill = (select, firstLabel, rows) => {
+      if (!select) return;
+      const saved = select.querySelector(`option[value="${SAVED_OPTION}"]`);
+      const key = JSON.stringify([rows, saved ? [saved.textContent, { ...saved.dataset }] : null]);
+      if (select.dataset.optionsKey === key) return;
+      const current = select.value;
+      select.innerHTML = `<option value="">${financeEscape(firstLabel)}</option>` +
+        rows.map(([value, label]) => `<option value="${financeEscape(value)}">${financeEscape(label)}</option>`).join("");
+      if (saved) select.insertBefore(saved, select.options[1] || null);
+      select.value = current;
+      if (select.value !== current) select.value = "";
+      select.dataset.optionsKey = key;
+    };
+
+    const employeeSelect = payrollField(form, "payroll_employee_id");
+    const pickedEmployee = employeeSelect?.value || "";
+    fill(employeeSelect, "Choose employee…", (state.data.employees || [])
+      .filter((row) => String(row.status || "active").toLowerCase() !== "inactive" || String(row.id) === pickedEmployee)
+      .map((row) => [String(row.id), employeeLabel(row)])
+      .sort((a, b) => a[1].localeCompare(b[1])));
+
+    fill(payrollField(form, "payroll_job_id"), "No job", (state.data.jobs || [])
+      .map((job) => [String(job.id), `${job.job_number || "No #"} — ${job.job_name || "Untitled"}`]));
+  }
+
+  function payrollSummaryHtml(calc) {
+    const esc = financeEscape;
+    if (!calc.employeeName) {
+      return `<p class="payroll-hint">Choose an employee. Their pay rate and per diem rate come from the Employees page.</p>`;
+    }
+
+    // The employee's rates, read-only.
+    const rate = (label, value, unit) => value
+      ? `<span>${label} <strong>${esc(rateText(value))}/${unit}</strong></span>`
+      : `<span>${label} <em class="payroll-missing">not set</em></span>`;
+    let html = `<div class="payroll-rates">${rate("Pay rate", calc.payRate, "hr")}${rate("Per diem", calc.perDiemRate, "day")}</div>`;
+
+    // Editing an expense whose employee has had a rate change since.
+    const changed = [];
+    if (calc.payRateSaved && calc.currentPayRate !== calc.payRate) changed.push(calc.currentPayRate ? `${rateText(calc.currentPayRate)}/hr` : "no pay rate");
+    if (calc.perDiemRateSaved && calc.currentPerDiemRate !== calc.perDiemRate) changed.push(calc.currentPerDiemRate ? `${rateText(calc.currentPerDiemRate)}/day` : "no per diem rate");
+    if (changed.length && calc.employee) {
+      html += `<p class="payroll-note">Rates saved with this expense. The Employees page now has ${esc(changed.join(" and "))}; choose ${esc(calc.employeeName)} again to use it.</p>`;
+    }
+
+    if (!calc.used) {
+      return `${html}<p class="payroll-hint">Enter the hours and per diem days worked. The pay fills in Amount.</p>`;
+    }
+
+    const line = (label, value, cls = "") =>
+      `<div class="payroll-line ${cls}"><span>${label}</span><strong>${esc(money(value))}</strong></div>`;
+    if (calc.hours) html += line(`${esc(countText(calc.hours))} ${calc.hours === 1 ? "hr" : "hrs"} × ${calc.payRate ? esc(rateText(calc.payRate)) : "—"}`, calc.hoursPay);
+    if (calc.days) html += line(`${esc(countText(calc.days))} per diem ${calc.days === 1 ? "day" : "days"} × ${calc.perDiemRate ? esc(rateText(calc.perDiemRate)) : "—"}`, calc.perDiemPay);
+    html += line("Total pay", calc.total, "payroll-total");
+
+    // A missing rate: say so, with a way to add it.
+    const missingField = calc.hours && !calc.payRate ? "pay_rate" : calc.days && !calc.perDiemRate ? "per_diem_rate" : "";
+    if (missingField) {
+      const fix = calc.employee
+        ? ` <button class="link-btn payroll-fix-btn" type="button" data-edit-employee="${esc(calc.employee.id)}" data-payroll-focus="${missingField}">Open ${esc(calc.employeeName)}</button>`
+        : "";
+      html += `<p class="payroll-warning">${esc(payrollProblem(calc))}${fix}</p>`;
+    }
+    return html;
+  }
+
+  // Shows the result and keeps Amount in step. Writes only what changed.
+  function updatePayrollCalc(form) {
+    if (!form) return;
+    const payroll = isPayrollForm(form);
+    const calc = readPayroll(form);
+    const locked = payroll && calc.used;
+    const amountField = payrollField(form, "amount");
+    if (amountField) {
+      if (locked) {
+        const value = calc.total.toFixed(2);
+        if (amountField.value !== value) amountField.value = value;
+        if (!amountField.readOnly) amountField.readOnly = true;
+        amountField.dataset.payrollAuto = "1";
+      } else if (amountField.dataset.payrollAuto) {
+        // Hours and days were cleared (or the category changed): Amount is typed by hand again.
+        amountField.readOnly = false;
+        delete amountField.dataset.payrollAuto;
+        if (payroll) amountField.value = "";
+      }
+      amountField.closest("label")?.classList.toggle("is-calculated", locked);
+    }
+    const summary = form.querySelector("#payrollSummary");
+    if (summary && payroll) {
+      const html = payrollSummaryHtml(calc);
+      if (summary.dataset.html !== html) {
+        summary.innerHTML = html;
+        summary.dataset.html = html;
+      }
+    }
+  }
+
+  function syncPayrollSection(form) {
+    if (!form) return;
+    const payroll = isPayrollForm(form);
+    form.querySelector(".expense-vendor-field")?.classList.toggle("hidden", payroll);
+    form.querySelector(".payroll-employee-field")?.classList.toggle("hidden", !payroll);
+    form.querySelector("#payrollCalc")?.classList.toggle("hidden", !payroll);
+    if (payroll) refreshPayrollOptions(form);
+    updatePayrollCalc(form);
+  }
+
+  // Edit: put a saved payroll expense's employee, job, hours and rates back.
+  function loadPayrollIntoForm(form, expense) {
+    clearSavedOptions(form);
+    clearSavedRates(form);
+    PAYROLL_INPUTS.forEach((name) => { const field = payrollField(form, name); if (field) field.value = ""; });
+    const employeeSelect = payrollField(form, "payroll_employee_id");
+    const jobSelect = payrollField(form, "payroll_job_id");
+    if (employeeSelect) employeeSelect.value = "";
+    if (jobSelect) jobSelect.value = "";
+
+    if (String(expense?.category || "").toLowerCase() === "payroll") {
+      const name = String(expense.vendor || "").trim();
+      const employee = name
+        ? (state.data.employees || []).find((row) => employeeLabel(row).toLowerCase() === name.toLowerCase())
+        : null;
+      if (employeeSelect) {
+        // Picked first, so an inactive employee still makes the list.
+        if (employee) {
+          employeeSelect.dataset.optionsKey = "";
+          employeeSelect.innerHTML = `<option value="${financeEscape(employee.id)}"></option>`;
+          employeeSelect.value = String(employee.id);
+        } else if (name) {
+          setSavedOption(employeeSelect, name, { savedName: name });
+        }
+      }
+
+      const parsed = parsePayrollNote(expense.note);
+      if (parsed) {
+        const set = (field, value) => { const input = payrollField(form, field); if (input) input.value = value ? String(value) : ""; };
+        set("payroll_hours", parsed.hours);
+        set("payroll_per_diem_days", parsed.days);
+        // Keep the rates it was saved with (until another employee is picked).
+        const saved = savedRates(form);
+        saved.savedFor = employeeSelect?.value || "";
+        if (parsed.hours) saved.savedPayRate = String(parsed.payRate);
+        if (parsed.days) saved.savedPerDiemRate = String(parsed.perDiemRate);
+        const noteField = payrollField(form, "note");
+        if (noteField) noteField.value = parsed.rest;
+        if (parsed.jobToken && jobSelect) {
+          const job = (state.data.jobs || []).find((row) => String(row.job_number || "").trim() === parsed.jobToken)
+            || (state.data.jobs || []).find((row) => payrollJobToken(row) === parsed.jobToken);
+          if (job) {
+            refreshPayrollOptions(form);
+            jobSelect.value = String(job.id);
+          } else {
+            setSavedOption(jobSelect, `Job ${parsed.jobToken}`, { savedToken: parsed.jobToken });
+          }
+        }
+      }
+    }
+    syncPayrollSection(form);
+  }
+
   async function uploadReceipt(file) {
     const path = `expenses/${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${safeName(file.name)}`;
     const { error } = await state.supabase.storage.from(BUCKET).upload(path, file, {
@@ -32055,6 +32540,7 @@ function on(selector, eventName, handler) {
     setField("expense_date", String(expense.expense_date || "").slice(0, 10) || today());
     setField("vendor", expense.vendor || "");
     setField("note", expense.note || "");
+    loadPayrollIntoForm(form, expense);
     const fileField = form.querySelector('[name="receipt"]');
     if (fileField) fileField.value = "";
     const title = $("#expenseFormTitle");
@@ -32091,15 +32577,31 @@ function on(selector, eventName, handler) {
       return;
     }
     const submitBtn = form.querySelector('[type="submit"]');
-    const amount = number(form.querySelector('[name="amount"]')?.value);
+    const category = String(form.querySelector('[name="category"]')?.value || "other").toLowerCase();
+    let amount = number(form.querySelector('[name="amount"]')?.value);
+    let vendor = form.querySelector('[name="vendor"]')?.value?.trim() || null;
+    let note = form.querySelector('[name="note"]')?.value?.trim() || null;
+
+    if (category === "payroll") {
+      const calc = readPayroll(form);
+      // The Vendor box is hidden for payroll; the employee is who was paid.
+      vendor = calc.employeeName || null;
+      if (calc.used) {
+        const problem = payrollProblem(calc);
+        if (problem) {
+          showToast(problem, true);
+          return;
+        }
+        amount = calc.total;
+        note = [payrollBreakdown(calc), note].filter(Boolean).join("\n");
+      }
+    }
+
     if (!(amount >= 0) || form.querySelector('[name="amount"]')?.value === "") {
       showToast("Enter a valid expense amount.", true);
       return;
     }
-    const category = String(form.querySelector('[name="category"]')?.value || "other").toLowerCase();
     const expenseDate = form.querySelector('[name="expense_date"]')?.value || today();
-    const vendor = form.querySelector('[name="vendor"]')?.value?.trim() || null;
-    const note = form.querySelector('[name="note"]')?.value?.trim() || null;
     const file = form.querySelector('[name="receipt"]')?.files?.[0] || null;
     const editId = expenseEditId(form);
     const editing = findExpense(editId);
@@ -32397,13 +32899,72 @@ function on(selector, eventName, handler) {
     selectFinanceMonth(hit.getAttribute("data-month"));
   });
 
+  // Payroll calculator events.
+  document.addEventListener("change", (event) => {
+    const field = event.target;
+    const form = field?.closest?.("#expenseForm");
+    if (!form) return;
+    if (field.name === "category") {
+      syncPayrollSection(form);
+    } else if (field.name === "payroll_employee_id") {
+      // A newly picked employee's rates come from the Employees page.
+      clearSavedRates(form);
+      updatePayrollCalc(form);
+    } else if (field.name === "payroll_job_id") {
+      updatePayrollCalc(form);
+    }
+  });
+
+  document.addEventListener("input", (event) => {
+    const field = event.target;
+    if (!PAYROLL_INPUTS.includes(field?.name) || !field.closest?.("#expenseForm")) return;
+    // Numbers only. These are text boxes so the mouse wheel can't change them.
+    const clean = field.value.replace(/[^\d.,]/g, "");
+    if (clean !== field.value) field.value = clean;
+    updatePayrollCalc(field.form);
+  });
+
+  // Employees, their rates or jobs may have changed since the lists were built.
+  document.addEventListener("focusin", (event) => {
+    if (!event.target?.matches?.('#expenseForm [name^="payroll_"]')) return;
+    if (event.target.tagName === "SELECT") refreshPayrollOptions(event.target.form);
+    updatePayrollCalc(event.target.form);
+  });
+
+  // "Add it to <employee>" opens the employee popup (the shared
+  // [data-edit-employee] handlers); put the cursor in the missing rate.
+  document.addEventListener("click", (event) => {
+    const fieldName = event.target.closest?.("[data-payroll-focus]")?.dataset.payrollFocus;
+    if (!fieldName) return;
+    setTimeout(() => {
+      try { document.querySelector(`#employeeForm [name="${fieldName}"]`)?.focus({ preventScroll: true }); } catch {}
+    }, 150);
+  });
+
+  // form.reset() (Cancel Edit, after a save) puts the category back to
+  // Material; hide the calculator to match once the reset has happened.
+  document.addEventListener("reset", (event) => {
+    if (event.target?.id !== "expenseForm") return;
+    const form = event.target;
+    setTimeout(() => {
+      clearSavedOptions(form);
+      clearSavedRates(form);
+      syncPayrollSection(form);
+    }, 0);
+  }, true);
+
   function primeExpenseDate() {
     const field = document.querySelector('#expenseForm [name="expense_date"]');
     if (field && !field.value) field.value = today();
   }
   document.addEventListener("DOMContentLoaded", primeExpenseDate);
   document.addEventListener("click", (event) => {
-    if (event.target?.closest?.('.nav-btn[data-view="finances"]')) setTimeout(primeExpenseDate, 0);
+    if (!event.target?.closest?.('.nav-btn[data-view="finances"]')) return;
+    setTimeout(() => {
+      primeExpenseDate();
+      // Back from the Employees page with a rate added: use it.
+      syncPayrollSection(document.querySelector("#expenseForm"));
+    }, 0);
   });
 })();
 
@@ -32686,9 +33247,17 @@ function on(selector, eventName, handler) {
     } finally {
       loadingCompanies = false;
       renderCompanies();
+      redrawJobTables();
     }
   }
   window.loadCompanies = loadCompanies;
+
+  // Due dates on Open / Closed Jobs come from company terms, which load after
+  // the jobs; draw those tables again whenever the companies change.
+  function redrawJobTables() {
+    try { window.PIMP_renderOpenJobsGroupedByInvoiceStatus?.(); } catch {}
+    try { window.renderJobs?.(); } catch {}
+  }
 
   // --- Form mode -----------------------------------------------------------
   function setFormMode(isEditing) {
@@ -32820,6 +33389,7 @@ function on(selector, eventName, handler) {
       // background instead of making the save wait for a full reload.
       mergeCompanyRow(savedRow);
       renderCompanies();
+      redrawJobTables();
       Promise.resolve(loadCompanies()).catch((error) => console.warn("Background company refresh failed:", error));
     } catch (error) {
       console.error("Company save failed:", error);
@@ -32863,6 +33433,7 @@ function on(selector, eventName, handler) {
       if (error) throw error;
       state.data.companies = companies().filter((company) => company.id !== id);
       renderCompanies();
+      redrawJobTables();
       toast("Company deleted.");
     } catch (error) {
       toast(String(error?.message || error), true);
@@ -34200,17 +34771,20 @@ function on(selector, eventName, handler) {
 })();
 
 /* ==========================================================================
-   TIMESHEETS: WEEKLY PDF UPLOADS
+   TIMESHEETS: WEEKLY UPLOADS
    --------------------------------------------------------------------------
-   "Upload Timesheet PDF" (and the Upload PDF button on each week and job
-   folder) opens a popup that files one or more PDFs under a week, and
-   optionally a job. Files go to the "job-documents" storage bucket like every
-   other upload, each with a documents row whose external_id is
-   "timesheet-week:<monday>:<storage path>" — that tag is what files it under
-   its week in the Saved Timesheets folders (installTimesheetJobFoldersAndEditingPatch).
-   A PDF uploaded for a job also shows in that job's Job Details timesheets.
+   The Timesheets page is an upload form (Darren, 2026-11-15): pick the week
+   (any day in it; ‹ › step a week), add one or more files of any type, then
+   Upload. Timesheets are not tied to a job. Files can also be dropped on the
+   form, and a week's "Add files" button in Saved Timesheets sets that week
+   here and opens the file chooser.
+
+   Each file goes to the "job-documents" storage bucket like every other
+   upload, with a documents row whose external_id is
+   "timesheet-week:<monday>:<storage path>". That tag is what files it under
+   its week in Saved Timesheets (installTimesheetJobFoldersAndEditingPatch).
    ========================================================================== */
-(function timesheetWeeklyPdfUploads() {
+(function timesheetWeeklyUploads() {
   const BUCKET = "job-documents";
   const MAX_INLINE_BYTES = 10 * 1024 * 1024; // same cap as the Job Details upload fallback
 
@@ -34229,67 +34803,90 @@ function on(selector, eventName, handler) {
   }
 
   function weeks() { return window.PIMP_timesheetWeeks || null; }
+  function uploadForm() { return qs("#timesheetUploadForm"); }
+  function weekInput() { return qs("#timesheetUploadWeek"); }
+  function fileInput() { return qs("#timesheetUploadFile"); }
 
-  function overlay() { return qs("#timesheetUploadModalOverlay"); }
-
-  function todayIso() {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  function isoDay(date) {
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
   }
 
-  function populateJobs(selectedJobId) {
-    const select = qs("#timesheetUploadJob");
-    if (!select) return;
-    const jobs = (state?.data?.jobs || []).slice().sort((a, b) =>
-      String(a.job_number || "").localeCompare(String(b.job_number || ""), undefined, { numeric: true }));
-    select.innerHTML = '<option value="">No specific job</option>' + jobs.map((job) =>
-      `<option value="${esc(job.id)}">${esc(`${job.job_number || "No #"} — ${job.job_name || "Untitled Job"}`)}</option>`).join("");
-    const keep = jobs.some((job) => String(job.id) === String(selectedJobId || ""));
-    select.value = keep ? String(selectedJobId) : "";
+  function todayIso() { return isoDay(new Date()); }
+
+  function shiftDays(iso, days) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ""));
+    const date = match ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])) : new Date();
+    date.setDate(date.getDate() + days);
+    return isoDay(date);
   }
 
   function updateWeekHint() {
     const hint = qs("#timesheetUploadWeekHint");
-    if (!hint) return;
-    const weekStart = weeks()?.weekStartOf(qs("#timesheetUploadWeek")?.value);
-    hint.textContent = weekStart ? `Files under the week of ${weeks().weekLabel(weekStart)}.` : "Pick any day in the week.";
+    const helpers = weeks();
+    if (!hint || !helpers) return;
+    const weekStart = helpers.weekStartOf(weekInput()?.value);
+    const text = weekStart
+      ? `Files go in the week of ${helpers.weekLabel(weekStart)}${weekStart === helpers.weekStartOf(todayIso()) ? " (this week)" : ""}.`
+      : "Pick any day in the week.";
+    if (hint.textContent !== text) hint.textContent = text;
   }
 
-  function openUpload({ weekStart = "", jobId = "" } = {}) {
-    const form = qs("#timesheetUploadForm");
-    const box = overlay();
-    if (!form || !box) return;
-    form.reset();
-    qs("#timesheetUploadWeek").value = weekStart || todayIso();
-    populateJobs(jobId);
+  function primeWeek() {
+    const input = weekInput();
+    if (input && !input.value) input.value = todayIso();
     updateWeekHint();
-    box.classList.remove("hidden");
-    box.setAttribute("aria-hidden", "false");
-    document.body.classList.add("job-modal-open");
-    setTimeout(() => { try { qs("#timesheetUploadFile")?.focus({ preventScroll: true }); } catch {} }, 30);
   }
 
-  function closeUpload() {
-    const box = overlay();
-    if (!box || box.classList.contains("hidden")) return;
-    box.classList.add("hidden");
-    box.setAttribute("aria-hidden", "true");
-    if (!qs(".job-modal-overlay:not(.hidden)")) document.body.classList.remove("job-modal-open");
+  function setWeek(iso) {
+    const input = weekInput();
+    if (!input || !iso) return;
+    input.value = iso;
+    updateWeekHint();
   }
 
-  function isPdf(file) {
-    return /pdf/i.test(file?.type || "") || /\.pdf$/i.test(file?.name || "");
+  function fileSizeText(bytes) {
+    const size = Number(bytes || 0);
+    if (!size) return "";
+    return size < 1024 * 1024 ? `${Math.max(1, Math.round(size / 1024))} KB` : `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function chosenFiles() { return Array.from(fileInput()?.files || []); }
+
+  function setChosenFiles(files) {
+    const input = fileInput();
+    if (!input) return;
+    try {
+      const transfer = new DataTransfer();
+      files.forEach((file) => transfer.items.add(file));
+      input.files = transfer.files;
+    } catch {
+      // A browser without DataTransfer: start over rather than keep stale files.
+      if (!files.length) input.value = "";
+    }
+  }
+
+  // The files about to be uploaded, under the file box.
+  function renderChosen() {
+    const list = qs("#timesheetUploadList");
+    const button = qs("#timesheetUploadSubmitBtn");
+    const files = chosenFiles();
+    if (list) {
+      list.hidden = !files.length;
+      list.innerHTML = files.map((file) =>
+        `<li><span class="timesheet-upload-name">${esc(file.name)}</span><small>${esc(fileSizeText(file.size))}</small></li>`).join("");
+    }
+    if (button && !button.disabled) button.textContent = files.length > 1 ? `Upload ${files.length} files` : "Upload";
   }
 
   function cleanFileName(name) {
-    return String(name || "timesheet.pdf").replace(/[^\w.\-]+/g, "_").replace(/_+/g, "_").slice(-120) || "timesheet.pdf";
+    return String(name || "timesheet").replace(/[^\w.\-]+/g, "_").replace(/_+/g, "_").slice(-120) || "timesheet";
   }
 
   function readAsBase64(file) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result || "").split(",").pop());
-      reader.onerror = () => reject(reader.error || new Error("Could not read the PDF."));
+      reader.onerror = () => reject(reader.error || new Error("Could not read the file."));
       reader.readAsDataURL(file);
     });
   }
@@ -34321,17 +34918,17 @@ function on(selector, eventName, handler) {
     throw lastError || new Error("The documents table did not accept the upload.");
   }
 
-  async function uploadOne(file, weekStart, jobId) {
-    const path = `timesheet-weeks/${weekStart}/${jobId || "no-job"}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${cleanFileName(file.name)}`;
+  async function uploadOne(file, weekStart) {
+    const path = `timesheet-weeks/${weekStart}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${cleanFileName(file.name)}`;
     const row = {
-      job_id: jobId || null,
+      job_id: null,
       file_name: file.name,
       original_file_name: file.name,
       file_status: "uploaded",
       external_source: "timesheet-week-upload",
       external_id: `${weeks().WEEK_UPLOAD_TAG}${weekStart}:${path}`,
       last_synced_at: new Date().toISOString(),
-      mime_type: file.type || "application/pdf",
+      mime_type: file.type || "application/octet-stream",
       file_size: file.size || 0
     };
 
@@ -34357,11 +34954,11 @@ function on(selector, eventName, handler) {
       }
     }
 
-    // Storage refused the file (bucket or policy not set up): keep the PDF in
-    // the row itself instead, as the Job Details upload does for small files.
-    console.warn("Timesheet PDF storage upload failed; saving it in the documents row instead:", storageError);
+    // Storage refused the file (bucket, policy or file type not allowed): keep
+    // it in the row itself instead, as the Job Details upload does for small files.
+    console.warn("Timesheet storage upload failed; saving it in the documents row instead:", storageError);
     if ((file.size || 0) > MAX_INLINE_BYTES) {
-      throw new Error(`File storage refused the upload (${storageError?.message || storageError}), and "${file.name}" is too large to save without it.`);
+      throw new Error(`file storage refused it (${storageError?.message || storageError}), and it is too large to save without it`);
     }
     return insertDocumentRow({
       ...row,
@@ -34373,51 +34970,67 @@ function on(selector, eventName, handler) {
     });
   }
 
+  let uploading = false;
+
   async function handleSubmit(event) {
     event.preventDefault();
+    if (uploading) return;
     if (!state?.supabase || !state?.session) {
       toast("Sign in before uploading timesheets.", true);
       return;
     }
     const helpers = weeks();
-    const weekStart = helpers?.weekStartOf(qs("#timesheetUploadWeek")?.value) || "";
-    const jobId = qs("#timesheetUploadJob")?.value || "";
-    const files = Array.from(qs("#timesheetUploadFile")?.files || []);
-    if (!weekStart) { toast("Pick the week these timesheets belong to.", true); return; }
-    if (!files.length) { toast("Choose a timesheet PDF to upload.", true); return; }
-    const notPdf = files.filter((file) => !isPdf(file));
-    if (notPdf.length) {
-      toast(`Only PDF files can be uploaded here. Not a PDF: ${notPdf.map((file) => file.name).join(", ")}`, true);
+    const weekStart = helpers?.weekStartOf(weekInput()?.value) || "";
+    const files = chosenFiles();
+    if (!weekStart) {
+      toast("Pick the week these timesheets are for.", true);
+      try { weekInput()?.focus(); } catch {}
+      return;
+    }
+    if (!files.length) {
+      toast("Choose the timesheet files to upload.", true);
       return;
     }
 
     const button = qs("#timesheetUploadSubmitBtn");
-    const buttonText = button?.textContent || "Upload";
+    uploading = true;
     if (button) button.disabled = true;
+    const failed = [];
     let uploaded = 0;
-    try {
-      for (const file of files) {
-        if (button) button.textContent = files.length > 1 ? `Uploading ${uploaded + 1} of ${files.length}…` : "Uploading…";
-        const doc = await uploadOne(file, weekStart, jobId);
+    for (const [index, file] of files.entries()) {
+      if (button) button.textContent = files.length > 1 ? `Uploading ${index + 1} of ${files.length}…` : "Uploading…";
+      try {
+        const doc = await uploadOne(file, weekStart);
         if (typeof mergeStateRow === "function") mergeStateRow("documents", doc);
         uploaded += 1;
+      } catch (error) {
+        console.error("Timesheet upload failed:", file.name, error);
+        failed.push({ file, message: String(error?.message || error) });
       }
-      closeUpload();
-      toast(`${uploaded === 1 ? "Timesheet PDF" : `${uploaded} timesheet PDFs`} uploaded to the week of ${helpers.weekLabel(weekStart)}.`);
-    } catch (error) {
-      console.error("Timesheet PDF upload failed:", error);
-      const done = uploaded ? `${uploaded} of ${files.length} uploaded, then one failed` : "Upload failed";
-      toast(`${done}: ${error?.message || error}`, true);
-    } finally {
-      if (button) {
-        button.disabled = false;
-        button.textContent = buttonText;
-      }
-      if (uploaded) {
-        helpers.openWeekFolders(weekStart, jobId);
-        try { if (typeof refreshWebsiteLists === "function") refreshWebsiteLists(); else window.renderTimesheets?.(); } catch {}
-        try { if (jobId) window.__pimpRefreshOpenJobDetails?.(jobId); } catch {}
-      }
+    }
+    uploading = false;
+    if (button) button.disabled = false;
+
+    // Failed files stay chosen so Upload can simply be pressed again.
+    setChosenFiles(failed.map((item) => item.file));
+    renderChosen();
+
+    const week = helpers.weekLabel(weekStart);
+    if (uploaded) {
+      helpers.openWeekFolders(weekStart);
+      try { window.renderTimesheets?.(); } catch {}
+      try {
+        qs(`#timesheetsTable [data-toggle-timesheet-folder="week:${weekStart}"]`)?.closest(".ts-week")
+          ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } catch {}
+    }
+    if (!failed.length) {
+      toast(`${uploaded === 1 ? "Timesheet" : `${uploaded} timesheets`} uploaded to the week of ${week}.`);
+    } else {
+      const reasons = failed.map((item) => `${item.file.name} (${item.message})`).join("; ");
+      toast(uploaded
+        ? `${uploaded} of ${files.length} uploaded to the week of ${week}. Not uploaded: ${reasons}. They are still selected; press Upload to try again.`
+        : `Upload failed: ${reasons}`, true);
     }
   }
 
@@ -34425,28 +35038,72 @@ function on(selector, eventName, handler) {
     if (event.target?.id === "timesheetUploadForm") handleSubmit(event);
   });
 
-  document.addEventListener("click", (event) => {
-    if (event.target.closest?.("#uploadTimesheetPdfBtn")) {
-      event.preventDefault();
-      openUpload();
-      return;
-    }
-    const folderButton = event.target.closest?.("[data-upload-timesheet-week]");
-    if (folderButton) {
-      event.preventDefault();
-      openUpload({ weekStart: folderButton.dataset.uploadTimesheetWeek, jobId: folderButton.dataset.uploadTimesheetJob || "" });
-      return;
-    }
-    if (event.target.closest?.("#closeTimesheetUploadBtn, #cancelTimesheetUploadBtn") || event.target === overlay()) closeUpload();
-  });
-
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeUpload();
+  document.addEventListener("change", (event) => {
+    if (event.target?.id === "timesheetUploadFile") renderChosen();
+    else if (event.target?.id === "timesheetUploadWeek") updateWeekHint();
   });
 
   document.addEventListener("input", (event) => {
     if (event.target?.id === "timesheetUploadWeek") updateWeekHint();
   });
+
+  document.addEventListener("click", (event) => {
+    const step = event.target.closest?.("[data-timesheet-week-step]");
+    if (step) {
+      event.preventDefault();
+      setWeek(shiftDays(weekInput()?.value || todayIso(), 7 * Number(step.dataset.timesheetWeekStep || 0)));
+      return;
+    }
+    // "Add files" on a week in Saved Timesheets: that week, then the file chooser.
+    const weekButton = event.target.closest?.("[data-upload-timesheet-week]");
+    if (weekButton) {
+      event.preventDefault();
+      setWeek(weekButton.dataset.uploadTimesheetWeek);
+      try { uploadForm()?.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {}
+      try { fileInput()?.click(); } catch {}
+      return;
+    }
+    if (event.target.closest?.('.nav-btn[data-view="timesheets"]')) setTimeout(primeWeek, 0);
+  });
+
+  /* Dropping files anywhere on the form adds them to those already chosen.
+     Elsewhere on the Timesheets page a drop is ignored, so a missed drop
+     doesn't make the browser leave the app to show the file. */
+  const hasFiles = (event) => Array.from(event.dataTransfer?.types || []).includes("Files");
+  let dragDepth = 0;
+
+  document.addEventListener("dragenter", (event) => {
+    if (!hasFiles(event) || !event.target.closest?.("#timesheetUploadForm")) return;
+    dragDepth += 1;
+    uploadForm()?.classList.add("is-dragover");
+  });
+
+  document.addEventListener("dragleave", (event) => {
+    if (!hasFiles(event) || !event.target.closest?.("#timesheetUploadForm")) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) uploadForm()?.classList.remove("is-dragover");
+  });
+
+  document.addEventListener("dragover", (event) => {
+    if (!hasFiles(event) || !event.target.closest?.("#timesheetsView")) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = event.target.closest("#timesheetUploadForm") ? "copy" : "none";
+  });
+
+  document.addEventListener("drop", (event) => {
+    if (!hasFiles(event) || !event.target.closest?.("#timesheetsView")) return;
+    event.preventDefault();
+    dragDepth = 0;
+    uploadForm()?.classList.remove("is-dragover");
+    if (!event.target.closest("#timesheetUploadForm") || uploading) return;
+    const seen = new Set(chosenFiles().map((file) => `${file.name}|${file.size}|${file.lastModified}`));
+    const added = Array.from(event.dataTransfer.files || []).filter((file) => !seen.has(`${file.name}|${file.size}|${file.lastModified}`));
+    setChosenFiles([...chosenFiles(), ...added]);
+    renderChosen();
+  });
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", primeWeek, { once: true });
+  else primeWeek();
 })();
 
 /* ==========================================================================
@@ -34486,10 +35143,10 @@ function on(selector, eventName, handler) {
 
   // Names follow "<material> <size> <spec>"; packaging goes in `pack`.
   // `was` lists earlier names, so rows saved under them are still recognised.
-  // `step` lets an item be split (0.25 = quarter rolls).
+  // Amounts go in quarters for every item (AMOUNT_STEP below).
   const MATERIAL_PRICE_LIST = [
     { id: "ceramic-fiber-1in-roll", group: "common", name: "Ceramic Fiber 1\" 8#", was: ["Ceramic Fiber #8 / 1\""], price: 93, unit: "roll", pack: "50 SF roll · 1\" × 24\" × 25'" },
-    { id: "silicone-grey-cloth", group: "common", name: "Silicone Cloth Grey 1700", was: ["Silicone Grey Cloth 1700", "Silicone Cloth Grey 17oz"], price: 800, unit: "roll", step: 0.25, pack: "17oz · 60\" × 150' roll · split in 1/4 rolls" },
+    { id: "silicone-grey-cloth", group: "common", name: "Silicone Cloth Grey 1700", was: ["Silicone Grey Cloth 1700", "Silicone Cloth Grey 17oz"], price: 800, unit: "roll", pack: "17oz · 60\" × 150' roll · split in 1/4 rolls" },
     { id: "nylon-rope-1-8", group: "common", name: "Nylon Rope 1/8\"", was: ["Black Rope 1/8\""], price: 55, unit: "roll", pack: "500' roll" },
     { id: "velcro-straps", group: "common", name: "Velcro Straps", price: 4, unit: "each" },
     { id: "washers", group: "common", name: "Washers 2-1/2\" 14GA", was: ["Speed Washer 14GA 2-1/2\"", "Speed Washers 2-1/2\" 14GA"], price: 188, unit: "box", pack: "Box of 1,000" },
@@ -34535,12 +35192,10 @@ function on(selector, eventName, handler) {
     { id: "pir-lr90-24", group: "pir", name: "2# PIR LR90 24 x 1-1/2", was: ["2# PIR Insulation LR90 24 x 1-1/2"], price: 184.54, unit: "each", pack: "Long-radius 90° elbow" }
   ];
 
-  // Whole units for things counted; any amount for things measured. An item's
-  // own `step` overrides both.
   const UNITS = {
-    each: { label: "each", plural: "each", whole: true },
-    box: { label: "box", plural: "boxes", whole: true },
-    roll: { label: "roll", plural: "rolls", whole: true },
+    each: { label: "each", plural: "each" },
+    box: { label: "box", plural: "boxes" },
+    roll: { label: "roll", plural: "rolls" },
     LF: { label: "LF", plural: "LF" },
     SF: { label: "SF", plural: "SF" },
     ft: { label: "ft", plural: "ft" },
@@ -34548,6 +35203,9 @@ function on(selector, eventName, handler) {
   };
   const DEFAULT_MARKUP = 25;
   const MAX_AMOUNT = 100000;
+  // Every amount is in quarters (Darren, 2026-11-15): − / + and the arrow
+  // keys move 0.25, and a typed amount is rounded to the nearest quarter.
+  const AMOUNT_STEP = 0.25;
   // MATERIAL_PRICE_LIST prices are before tax. Every price shown, written into
   // a row and charged has this tax added (kept to a tenth of a cent).
   const MATERIAL_TAX_RATE = 0.08;
@@ -34590,9 +35248,8 @@ function on(selector, eventName, handler) {
     let amount = Number(String(value ?? "").replace(/,/g, "").trim());
     if (!Number.isFinite(amount) || amount <= 0) return 0;
     amount = Math.min(amount, MAX_AMOUNT);
-    if (item.step) amount = Math.round(amount / item.step) * item.step;
-    else if (unitOf(item).whole) return Math.round(amount);
-    return Math.round(amount * 100) / 100;
+    // Anything above zero is at least one quarter, so a small amount isn't dropped.
+    return Math.max(AMOUNT_STEP, Math.round(amount / AMOUNT_STEP) * AMOUNT_STEP);
   }
 
   /* --- The Materials rows of the open cost tracker ------------------------ */
@@ -34877,9 +35534,9 @@ function on(selector, eventName, handler) {
     else if (link.offsetLeft + link.offsetWidth > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = link.offsetLeft + link.offsetWidth - nav.clientWidth + 12;
   }
 
-  // − / + and the arrow keys: one step (a quarter roll for split items).
+  // − / + and the arrow keys: one quarter.
   function stepAmount(item, direction) {
-    setAmount(item, Math.max(0, (picks.get(item.id) || 0) + direction * (item.step || 1)), { updateInput: true });
+    setAmount(item, Math.max(0, (picks.get(item.id) || 0) + direction * AMOUNT_STEP), { updateInput: true });
   }
 
   function itemElement(id) {
@@ -34976,7 +35633,9 @@ function on(selector, eventName, handler) {
     startingPicks = new Map();
     materialRows().forEach((row) => {
       const found = listedMaterialInRow(row);
-      if (found && !startingPicks.has(found.item.id)) startingPicks.set(found.item.id, found.amount);
+      // Rounded the way the window shows it, so a saved row with an older
+      // amount (e.g. 7.33 SF) is left alone unless its amount is changed.
+      if (found && !startingPicks.has(found.item.id)) startingPicks.set(found.item.id, cleanAmount(found.item, found.amount));
     });
     picks = new Map(startingPicks);
     showOnlyPicked = false;
