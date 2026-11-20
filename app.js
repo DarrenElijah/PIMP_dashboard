@@ -23,6 +23,43 @@ window.addEventListener("click", (event) => {
   }
 }, true);
 
+// Job Details → "Add an existing document" types, used by the upload form,
+// the save code and the Attached Files lists. The documents table may still
+// have document_type as an enum that only takes the older names (Cost
+// Tracker / Invoice / Timesheet / Job File). Then the file is saved as
+// "Job File", and label() reads the chosen type back from the storage folder
+// (<job id>/before_pics/...) or the external_id (inline-upload:<job>:before_pics:...).
+window.PIMP_jobDocumentTypes = (function jobDocumentTypes() {
+  const TYPES = ["Before pics", "After pics", "Field Ticket", "Other File"];
+  const DEFAULT_TYPE = "Other File";
+  const slug = (type) => String(type || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  const BY_SLUG = new Map(TYPES.map((type) => [slug(type), type]));
+
+  // "Before pics" / "before_pics" → "Before pics"; anything else → "".
+  function match(value) {
+    return BY_SLUG.get(slug(value)) || "";
+  }
+
+  // The type a saved document is shown under. Older uploads keep their own
+  // type (Cost Tracker, Invoice, Timesheet); plain "Job File" reads "Other File".
+  function label(doc) {
+    const direct = match(doc?.document_type);
+    if (direct) return direct;
+    const where = `${doc?.storage_path || ""} ${doc?.external_id || ""}`.toLowerCase();
+    for (const [key, type] of BY_SLUG) {
+      if (where.includes(`/${key}/`) || where.includes(`:${key}:`)) return type;
+    }
+    const raw = String(doc?.document_type || "").trim();
+    return !raw || /^job[\s_]?file$/i.test(raw) ? DEFAULT_TYPE : raw;
+  }
+
+  function optionsHtml(selected = DEFAULT_TYPE) {
+    return TYPES.map((type) => `<option value="${type}"${type === selected ? " selected" : ""}>${type}</option>`).join("");
+  }
+
+  return { list: TYPES.slice(), defaultType: DEFAULT_TYPE, slug, match, label, optionsHtml };
+})();
+
 const CONFIG_STORAGE_KEY = "pimp_dashboard_supabase_config_v1";
 
 // Locked Supabase connection for GitHub Pages.
@@ -10492,6 +10529,8 @@ document.addEventListener("click", (event) => {
     const value = String(type || "").trim();
     const name = String(file?.name || "").toLowerCase();
     const lower = value.toLowerCase();
+    const jobType = window.PIMP_jobDocumentTypes?.match(value);
+    if (jobType) return jobType;
 
     // Some existing Supabase projects still have document_type as an enum.
     // Keep upload types compatible with the older enum names used by the dashboard.
@@ -11452,7 +11491,7 @@ function documentTypeVariants(type, fileName = "") {
                   <div class="uploaded-file-icon">${documentTypeIcon(doc.document_type, doc.file_name)}</div>
                   <div class="uploaded-file-info">
                     <strong>${textSafe(doc.file_name || "Uploaded file")}</strong>
-                    <span>${textSafe(doc.document_type || "Job File")} • ${displayFileSize(doc.file_size)} • ${textSafe(doc.file_status || "uploaded")}</span>
+                    <span>${textSafe(window.PIMP_jobDocumentTypes.label(doc))} • ${displayFileSize(doc.file_size)} • ${textSafe(doc.file_status || "uploaded")}</span>
                   </div>
                   <div class="uploaded-file-actions">
                     <button class="link-btn" data-open-uploaded-doc="${attrSafeUpload(doc.id || doc.external_id)}" type="button">Open</button>
@@ -11770,7 +11809,7 @@ async function openUploadedDocument(docId, download = false) {
             <div class="uploaded-file-icon">${docTypeIcon(doc.document_type, doc.file_name || doc.original_file_name)}</div>
             <div class="job-detail-file-info">
               <strong>${html(doc.file_name || doc.original_file_name || "Attached file")}</strong>
-              <span>${html(doc.document_type || "Job File")}${doc.file_size ? ` • ${fileSizeText(doc.file_size)}` : ""} • ${html(doc.file_status || "uploaded")}</span>
+              <span>${html(window.PIMP_jobDocumentTypes.label(doc))}${doc.file_size ? ` • ${fileSizeText(doc.file_size)}` : ""} • ${html(doc.file_status || "uploaded")}</span>
             </div>
             <div class="job-detail-file-actions">
               <button class="link-btn" data-open-uploaded-doc="${attr(doc.id || doc.external_id)}" type="button">Open</button>
@@ -11890,12 +11929,7 @@ async function openUploadedDocument(docId, download = false) {
                 <input type="hidden" name="job_id" value="${attr(job.id)}" />
                 <label>
                   Document Type
-                  <select name="document_type">
-                    <option value="Job File" selected>Other Job File</option>
-                    <option value="Cost Tracker">Cost Tracker</option>
-                    <option value="Invoice">Invoice</option>
-                    <option value="Timesheet">Timesheet</option>
-                  </select>
+                  <select name="document_type">${window.PIMP_jobDocumentTypes.optionsHtml()}</select>
                 </label>
                 <label class="wide">
                   Choose File(s)
@@ -13255,6 +13289,10 @@ async function openUploadedDocument(docId, download = false) {
   }, true);
 
   function normalizeDocumentType(selectedType, file) {
+    // Job Details types (Before pics, After pics, Field Ticket, Other File) are
+    // kept as picked: no guessing from the file name.
+    const jobType = window.PIMP_jobDocumentTypes?.match(selectedType);
+    if (jobType) return jobType;
     const type = String(selectedType || "Job File").toLowerCase();
     const name = String(file?.name || "").toLowerCase();
     if (type.includes("cost") || /cost|tracker|bid|\.xlsx$|\.xlsm$|\.xls$/.test(name)) return "Cost Tracker";
@@ -13264,6 +13302,9 @@ async function openUploadedDocument(docId, download = false) {
   }
   function documentTypeVariants(type, file) {
     const normalized = normalizeDocumentType(type, file);
+    // A Job Details type the database won't take (older enum) is saved as
+    // "Job File"; PIMP_jobDocumentTypes.label() reads it back from the path.
+    if (window.PIMP_jobDocumentTypes?.match(normalized)) return [normalized, "Job File", "job_file"];
     const snake = normalized.toLowerCase().replace(/\s+/g, "_");
     return Array.from(new Set([normalized, snake, normalized.toLowerCase(), "Job File", "job_file"]));
   }
@@ -13357,7 +13398,9 @@ async function openUploadedDocument(docId, download = false) {
 
     let lastError = null;
     const seen = new Set();
+    const rejectedTypes = new Set();
     for (const attempt of attempts) {
+      if (rejectedTypes.has(attempt.document_type)) continue;
       const key = JSON.stringify(Object.keys(attempt).sort().map((name) => [name, attempt[name]]));
       if (seen.has(key)) continue;
       seen.add(key);
@@ -13369,6 +13412,9 @@ async function openUploadedDocument(docId, download = false) {
       } catch (error) {
         lastError = error;
         const message = String(error?.message || error || "");
+        // The column doesn't take this type name (enum or check constraint):
+        // skip the other attempts with it and go straight to the next name.
+        if (/document_type/i.test(message) || message.includes(`"${attempt.document_type}"`)) rejectedTypes.add(attempt.document_type);
         const retryable = /column|schema cache|does not exist|Could not find|document_type|enum|check constraint|uploaded_by|foreign key|not-null|storage_path|storage_bucket|mime_type|file_size|original_file_name|file_data|pdf_url|google_drive_url/i.test(message);
         if (!retryable) break;
       }
@@ -13427,7 +13473,9 @@ async function openUploadedDocument(docId, download = false) {
       original_file_name: file.name,
       file_status: "uploaded",
       external_source: "dashboard-inline-upload",
-      external_id: `inline-upload:${jobId || "unassigned"}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}:${safeName}`,
+      // The type's folder name sits in the id so the type can be read back
+      // if the database stores it as "Job File" (see PIMP_jobDocumentTypes).
+      external_id: `inline-upload:${jobId || "unassigned"}:${type.replace(/\s+/g, "_").toLowerCase()}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}:${safeName}`,
       mime_type: file.type || "application/octet-stream",
       file_size: file.size || 0,
       file_data_base64: base64,
@@ -14055,13 +14103,8 @@ async function openUploadedDocument(docId, download = false) {
       form.dataset.finalUploadRepairUi = "true";
       const select = form.querySelector('[name="document_type"]');
       if (select) {
-        select.innerHTML = `
-          <option value="Job File" selected>Other Job File</option>
-          <option value="Cost Tracker">Cost Tracker</option>
-          <option value="Invoice">Invoice</option>
-          <option value="Timesheet">Timesheet</option>
-        `;
-        select.value = "Job File";
+        select.innerHTML = window.PIMP_jobDocumentTypes.optionsHtml();
+        select.value = window.PIMP_jobDocumentTypes.defaultType;
       }
       const file = form.querySelector('input[type="file"]');
       if (file) file.setAttribute("accept", ".xlsx,.xls,.xlsm,.pdf,.doc,.docx,.csv,.png,.jpg,.jpeg,.webp,.txt");
@@ -18452,7 +18495,7 @@ This removes it from the job documents list.`)) return;
     if (/cost|tracker|spreadsheet|excel|\.xlsx|\.xls/.test(text)) return "📊";
     if (/invoice|pdf/.test(text)) return "📄";
     if (/timesheet|time sheet/.test(text)) return "🕘";
-    if (/image|photo|\.png|\.jpe?g|\.webp|\.gif/.test(text)) return "🖼️";
+    if (/image|photo|\bpics\b|\.png|\.jpe?g|\.webp|\.gif/.test(text)) return "🖼️";
     return "📎";
   }
 
@@ -18547,10 +18590,11 @@ This removes it from the job documents list.`)) return;
         ${docs.map((doc) => {
           const docId = doc.id || doc.external_id || "";
           const fileName = doc.file_name || doc.original_file_name || "Attached file";
-          const detail = [doc.document_type || "Job File", fileSizeText(doc.file_size), doc.file_status || "uploaded"].filter(Boolean).join(" • ");
+          const typeLabel = window.PIMP_jobDocumentTypes.label(doc);
+          const detail = [typeLabel, fileSizeText(doc.file_size), doc.file_status || "uploaded"].filter(Boolean).join(" • ");
           return `
             <article class="job-detail-file-row">
-              <div class="uploaded-file-icon">${documentIcon(doc.document_type, fileName)}</div>
+              <div class="uploaded-file-icon">${documentIcon(typeLabel, fileName)}</div>
               <div class="job-detail-file-info">
                 <strong>${safeHtml(fileName)}</strong>
                 <span>${safeHtml(detail)}</span>
@@ -18634,12 +18678,7 @@ This removes it from the job documents list.`)) return;
               <input type="hidden" name="job_id" value="${safeAttr(job.id)}" />
               <label>
                 Document Type
-                <select name="document_type">
-                  <option value="Job File" selected>Other Job File</option>
-                  <option value="Cost Tracker">Cost Tracker</option>
-                  <option value="Invoice">Invoice</option>
-                  <option value="Timesheet">Timesheet</option>
-                </select>
+                <select name="document_type">${window.PIMP_jobDocumentTypes.optionsHtml()}</select>
               </label>
               <label class="job-detail-upload-file">
                 <span class="sr-only">Choose File(s)</span>
@@ -23492,8 +23531,10 @@ ${docs.length ? `
 /* ========================================================================
    FINAL JOB DETAILS DOCUMENT UPLOAD DEFAULT PATCH
    ------------------------------------------------------------------------
-   Keeps the Job Details "Add an existing document" section compact and makes
-   Other Job File the default document type after every modal refresh.
+   Keeps the Job Details "Add an existing document" section compact, keeps its
+   Document Type list to Before pics / After pics / Field Ticket / Other File
+   (PIMP_jobDocumentTypes) and makes Other File the default after every
+   modal refresh.
    ======================================================================== */
 (function finalJobDetailsDocumentUploadDefaultPatch() {
   if (window.PIMP_FINAL_JOB_DETAILS_DOCUMENT_UPLOAD_DEFAULT_PATCH) return;
@@ -23503,7 +23544,7 @@ ${docs.length ? `
     return Array.from((root || document).querySelectorAll(selector));
   }
 
-  // Forms that already got the "Other Job File" default. Setting it on every
+  // Forms that already got the "Other File" default. Setting it on every
   // pass undid the type a user had just picked whenever anything on the page
   // changed. A WeakSet, not a data attribute, so marking a form is no DOM change.
   const defaultedUploadForms = new WeakSet();
@@ -23532,20 +23573,15 @@ ${docs.length ? `
       if (!form.classList.contains("job-detail-upload-form-compact")) form.classList.add("job-detail-upload-form-compact");
       const select = form.querySelector('[name="document_type"]');
       if (select) {
-        const choices = [
-          ["Job File", "Other Job File"],
-          ["Cost Tracker", "Cost Tracker"],
-          ["Invoice", "Invoice"],
-          ["Timesheet", "Timesheet"]
-        ];
+        const types = window.PIMP_jobDocumentTypes;
         const currentValues = Array.from(select.options).map((option) => option.value + "::" + option.textContent);
-        const desiredValues = choices.map((choice) => choice[0] + "::" + choice[1]);
+        const desiredValues = types.list.map((type) => type + "::" + type);
         if (currentValues.join("|") !== desiredValues.join("|")) {
-          select.innerHTML = choices.map(([value, label], index) => `<option value="${value}"${index === 0 ? " selected" : ""}>${label}</option>`).join("");
+          select.innerHTML = types.optionsHtml();
         }
         if (!defaultedUploadForms.has(form)) {
           defaultedUploadForms.add(form);
-          select.value = "Job File";
+          if (select.value !== types.defaultType) select.value = types.defaultType;
         }
       }
       const file = form.querySelector('input[type="file"]');
@@ -32123,19 +32159,26 @@ function on(selector, eventName, handler) {
      and a calculator appears: optional job, hours and per diem days. The pay
      rate and per diem rate are not typed here: they come from the employee's
      record on the Employees page (shown read-only, with a button to open the
-     employee when one is missing). Pay = hours × pay rate + days × per diem
-     rate, and it fills Amount, which stays read-only while hours or days are
-     filled.
+     employee when one is missing). Hours are the week's hours: the first 40
+     are paid at the pay rate and every hour past 40 at 1.5× it (overtime).
+     Pay = regular hours × pay rate + overtime hours × 1.5 × pay rate
+     + days × per diem rate, and it fills Amount, which stays read-only while
+     hours or days are filled.
 
      The expenses table has no columns for these, so they are saved as text:
      Vendor is the employee's name, and the note's first line is the breakdown,
        "Job 008-26 · 40 hrs @ $32.00/hr + 3 per diem days @ $125.00/day"
+       "40 hrs @ $35.00/hr + 5 OT hrs @ $52.50/hr"   (over 40 hours)
      followed by anything typed in Note. Editing the expense reads the line
      back and keeps the rates it was saved with, so reopening an old expense
-     after a raise doesn't reprice it. Picking an employee again (or another
-     one) takes the rates from the Employees page. */
+     after a raise doesn't reprice it. An expense saved before overtime was
+     added ("45 hrs @ $35.00/hr") likewise stays at one rate. Picking an
+     employee again (or another one) takes the rates from the Employees page
+     and works out overtime. */
   const SAVED_OPTION = "__saved__";
   const PAYROLL_INPUTS = ["payroll_hours", "payroll_per_diem_days"];
+  const OVERTIME_AFTER_HOURS = 40;
+  const OVERTIME_MULTIPLIER = 1.5;
   const round2 = (value) => Math.round(value * 100) / 100;
   const round3 = (value) => Math.round(value * 1000) / 1000;
 
@@ -32193,6 +32236,7 @@ function on(selector, eventName, handler) {
     delete data.savedFor;
     delete data.savedPayRate;
     delete data.savedPerDiemRate;
+    delete data.savedNoOvertime;
   }
 
   function readPayroll(form) {
@@ -32224,21 +32268,36 @@ function on(selector, eventName, handler) {
     const typed = (name) => String(payrollField(form, name)?.value || "").trim();
     const hours = round2(payrollNumber(typed("payroll_hours")) || 0);
     const days = round2(payrollNumber(typed("payroll_per_diem_days")) || 0);
+
+    // Hours past 40 for the week are overtime at 1.5× the pay rate, unless this
+    // expense was saved before overtime existed (then all hours at one rate).
+    const noOvertime = useSaved && Boolean(saved.savedNoOvertime);
+    const overtimeHours = noOvertime ? 0 : round2(Math.max(0, hours - OVERTIME_AFTER_HOURS));
+    const regularHours = round2(hours - overtimeHours);
+    const overtimeRate = round3(payRate * OVERTIME_MULTIPLIER);
+    const regularPay = round2(regularHours * payRate);
+    const overtimePay = round2(overtimeHours * overtimeRate);
     return {
       employee,
       employeeName,
       jobToken,
       hours,
+      regularHours,
+      overtimeHours,
       days,
       payRate,
+      overtimeRate,
       perDiemRate,
       payRateSaved,
       perDiemRateSaved,
+      noOvertime,
       currentPayRate,
       currentPerDiemRate,
-      hoursPay: round2(hours * payRate),
+      regularPay,
+      overtimePay,
+      hoursPay: round2(regularHours * payRate + overtimeHours * overtimeRate),
       perDiemPay: round2(days * perDiemRate),
-      total: round2(hours * payRate + days * perDiemRate),
+      total: round2(regularHours * payRate + overtimeHours * overtimeRate + days * perDiemRate),
       // Anything typed in Hours or Per Diem Days puts the calculator in charge of Amount.
       used: Boolean(typed("payroll_hours") || typed("payroll_per_diem_days"))
     };
@@ -32260,28 +32319,39 @@ function on(selector, eventName, handler) {
 
   function payrollBreakdown(calc) {
     const parts = [];
-    if (calc.hours) parts.push(`${countText(calc.hours)} ${calc.hours === 1 ? "hr" : "hrs"} @ ${rateText(calc.payRate)}/hr`);
+    if (calc.hours) {
+      parts.push(`${countText(calc.regularHours)} ${calc.regularHours === 1 ? "hr" : "hrs"} @ ${rateText(calc.payRate)}/hr`);
+      if (calc.overtimeHours) {
+        parts.push(`${countText(calc.overtimeHours)} OT ${calc.overtimeHours === 1 ? "hr" : "hrs"} @ ${rateText(calc.overtimeRate)}/hr`);
+      }
+    }
     if (calc.days) parts.push(`${countText(calc.days)} per diem ${calc.days === 1 ? "day" : "days"} @ ${rateText(calc.perDiemRate)}/day`);
     if (!parts.length) return "";
     return `${calc.jobToken ? `Job ${calc.jobToken} · ` : ""}${parts.join(" + ")}`;
   }
 
-  const PAYROLL_BREAKDOWN_RE = /^(?:Job (.+?) · )?(?:([\d.,]+) hrs? @ \$([\d.,]+)\/hr)?(?: \+ )?(?:([\d.,]+) per diem days? @ \$([\d.,]+)\/day)?$/;
+  // Groups: 1 job, 2 hours, 3 pay rate, 4 overtime hours, 5 overtime rate,
+  // 6 per diem days, 7 per diem rate. The overtime part is optional, so notes
+  // saved before overtime was added still parse.
+  const PAYROLL_BREAKDOWN_RE = /^(?:Job (.+?) · )?(?:([\d.,]+) hrs? @ \$([\d.,]+)\/hr)?(?: \+ ([\d.,]+) OT hrs? @ \$([\d.,]+)\/hr)?(?: \+ )?(?:([\d.,]+) per diem days? @ \$([\d.,]+)\/day)?$/;
 
   // A saved note back into its parts, or null when its first line is not a breakdown.
+  // `hours` is the week's total (regular + overtime).
   function parsePayrollNote(note) {
     const text = String(note || "");
     const newline = text.indexOf("\n");
     const firstLine = (newline === -1 ? text : text.slice(0, newline)).trim();
     const match = PAYROLL_BREAKDOWN_RE.exec(firstLine);
-    if (!match || (!match[2] && !match[4])) return null;
+    if (!match || (!match[2] && !match[6])) return null;
     const toNumber = (value) => (value ? Number(value.replace(/,/g, "")) || 0 : 0);
+    const overtimeHours = toNumber(match[4]);
     return {
       jobToken: match[1] || "",
-      hours: toNumber(match[2]),
+      hours: round2(toNumber(match[2]) + overtimeHours),
       payRate: toNumber(match[3]),
-      days: toNumber(match[4]),
-      perDiemRate: toNumber(match[5]),
+      overtimeHours,
+      days: toNumber(match[6]),
+      perDiemRate: toNumber(match[7]),
       rest: newline === -1 ? "" : text.slice(newline + 1).trim()
     };
   }
@@ -32343,7 +32413,10 @@ function on(selector, eventName, handler) {
     const rate = (label, value, unit) => value
       ? `<span>${label} <strong>${esc(rateText(value))}/${unit}</strong></span>`
       : `<span>${label} <em class="payroll-missing">not set</em></span>`;
-    let html = `<div class="payroll-rates">${rate("Pay rate", calc.payRate, "hr")}${rate("Per diem", calc.perDiemRate, "day")}</div>`;
+    const overtimeRate = calc.payRate && !calc.noOvertime
+      ? `<span>Overtime <strong>${esc(rateText(calc.overtimeRate))}/hr</strong></span>`
+      : "";
+    let html = `<div class="payroll-rates">${rate("Pay rate", calc.payRate, "hr")}${overtimeRate}${rate("Per diem", calc.perDiemRate, "day")}</div>`;
 
     // Editing an expense whose employee has had a rate change since.
     const changed = [];
@@ -32352,14 +32425,24 @@ function on(selector, eventName, handler) {
     if (changed.length && calc.employee) {
       html += `<p class="payroll-note">Rates saved with this expense. The Employees page now has ${esc(changed.join(" and "))}; choose ${esc(calc.employeeName)} again to use it.</p>`;
     }
+    // Editing an expense saved before overtime was added.
+    if (calc.noOvertime && calc.hours > OVERTIME_AFTER_HOURS) {
+      html += `<p class="payroll-note">Saved before overtime was added, so all ${esc(countText(calc.hours))} hrs are at one rate.${calc.employee ? ` Choose ${esc(calc.employeeName)} again to pay the hours past ${OVERTIME_AFTER_HOURS} at 1.5×.` : ""}</p>`;
+    }
 
     if (!calc.used) {
-      return `${html}<p class="payroll-hint">Enter the hours and per diem days worked. The pay fills in Amount.</p>`;
+      return `${html}<p class="payroll-hint">Enter the week's hours and the per diem days. Hours past ${OVERTIME_AFTER_HOURS} are paid at 1.5× the pay rate. The pay fills in Amount.</p>`;
     }
 
     const line = (label, value, cls = "") =>
       `<div class="payroll-line ${cls}"><span>${label}</span><strong>${esc(money(value))}</strong></div>`;
-    if (calc.hours) html += line(`${esc(countText(calc.hours))} ${calc.hours === 1 ? "hr" : "hrs"} × ${calc.payRate ? esc(rateText(calc.payRate)) : "—"}`, calc.hoursPay);
+    const rateLabel = (value) => (value ? esc(rateText(value)) : "—");
+    if (calc.hours && calc.overtimeHours) {
+      html += line(`${esc(countText(calc.regularHours))} regular hrs × ${rateLabel(calc.payRate)}`, calc.regularPay);
+      html += line(`${esc(countText(calc.overtimeHours))} overtime ${calc.overtimeHours === 1 ? "hr" : "hrs"} × ${rateLabel(calc.overtimeRate)} (1.5×)`, calc.overtimePay);
+    } else if (calc.hours) {
+      html += line(`${esc(countText(calc.hours))} ${calc.hours === 1 ? "hr" : "hrs"} × ${rateLabel(calc.payRate)}`, calc.hoursPay);
+    }
     if (calc.days) html += line(`${esc(countText(calc.days))} per diem ${calc.days === 1 ? "day" : "days"} × ${calc.perDiemRate ? esc(rateText(calc.perDiemRate)) : "—"}`, calc.perDiemPay);
     html += line("Total pay", calc.total, "payroll-total");
 
@@ -32451,6 +32534,8 @@ function on(selector, eventName, handler) {
         saved.savedFor = employeeSelect?.value || "";
         if (parsed.hours) saved.savedPayRate = String(parsed.payRate);
         if (parsed.days) saved.savedPerDiemRate = String(parsed.perDiemRate);
+        // Over 40 hours with no overtime part: saved before overtime was added.
+        if (parsed.hours > OVERTIME_AFTER_HOURS && !parsed.overtimeHours) saved.savedNoOvertime = "1";
         const noteField = payrollField(form, "note");
         if (noteField) noteField.value = parsed.rest;
         if (parsed.jobToken && jobSelect) {
@@ -35157,6 +35242,8 @@ function on(selector, eventName, handler) {
     { id: "cal-sil-block-1-5", group: "insulation", name: "Cal Sil Block 1-1/2\" 3V", price: 7.94, unit: "each", pack: "1-1/2\" × 12\" × 36\" block · 3V scored" },
 
     { id: "tube-wrap-1", group: "tubewrap", name: "Tube Wrap 1\"", was: ["1\" Tube Wrap"], price: 11.5, unit: "ft" },
+    { id: "tube-wrap-2", group: "tubewrap", name: "Tube Wrap 2\"", price: 13, unit: "ft" },
+    { id: "tube-wrap-3", group: "tubewrap", name: "Tube Wrap 3\"", price: 15, unit: "ft" },
     { id: "tube-wrap-4", group: "tubewrap", name: "Tube Wrap 4\"", was: ["4\" Tube Wrap"], price: 16, unit: "ft" },
     { id: "tube-wrap-6", group: "tubewrap", name: "Tube Wrap 6\"", was: ["6\" Tube Wrap"], price: 20, unit: "ft" },
     { id: "tube-wrap-10", group: "tubewrap", name: "Tube Wrap 10\"", was: ["10\" Tube Wrap"], price: 27, unit: "ft" },
