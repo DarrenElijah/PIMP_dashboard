@@ -1907,6 +1907,14 @@ function calculateLaborPersonnelHours(fields, totalJobDays = null) {
   return qty > 0 ? qty * regularHours : 0;
 }
 
+// OT person-hours for a labor row: QTY × OT hours (2 people × 8 OT hours =
+// 16), the same rule the OT cost uses. PERSONNEL TOTAL's OT HOURS adds these
+// up, as its HOURS adds up QTY × hours (effective_hours).
+function laborOtPersonnelHours(row) {
+  const qty = number(row?.qty);
+  return qty > 0 ? qty * number(row?.ot_hours) : 0;
+}
+
 function calculateCostLine(category, fields, options = {}) {
   const hasQty = hasNumericInput(fields, "qty");
   const qty = hasQty
@@ -2539,18 +2547,27 @@ function addSheetCostRow(category, defaults = {}) {
       <td><button class="sheet-remove-btn" data-remove-sheet-row type="button">×</button></td>`;
   }
 
+  // Locked cells display but can't be typed over (readOnly also stops the
+  // arrow keys and mouse wheel from changing them). Code can still set them.
+  const lockField = (field) => {
+    const input = row.querySelector(`[data-field="${field}"]`);
+    if (!input) return;
+    input.readOnly = true;
+    input.tabIndex = -1;
+    input.setAttribute("aria-readonly", "true");
+    input.classList.add("locked-rate");
+  };
+
   // Personnel (labor) rate & cost columns are fixed company rates: lock them so
   // they display but can't be edited. Qty / Hours / OT Hours stay editable.
   if (category === "labor") {
-    ["cost_rate", "ot_cost_rate", "bill_rate", "ot_bill_rate"].forEach((field) => {
-      const input = row.querySelector(`[data-field="${field}"]`);
-      if (!input) return;
-      input.readOnly = true;
-      input.tabIndex = -1;
-      input.setAttribute("aria-readonly", "true");
-      input.classList.add("locked-rate");
-    });
+    ["cost_rate", "ot_cost_rate", "bill_rate", "ot_bill_rate"].forEach(lockField);
   }
+
+  // MATERIALS AND ADDITIONAL: the Markup % is fixed (Darren, 2026-11-30): new
+  // rows get the default 25%, saved rows keep the markup they were saved with.
+  // Subcontractor markups stay editable.
+  if (category === "materials") lockField("markup_percent");
 
   body.appendChild(row);
   recomputeCostTrackerTotals();
@@ -2632,7 +2649,7 @@ function recomputeCostTrackerTotals() {
   const laborRows = items.filter((item) => item.category === "labor");
   setText("#sheetLaborQty", cleanNumberDisplay(laborRows.reduce((sum, row) => sum + number(row.qty), 0)));
   setText("#sheetLaborHours", cleanNumberDisplay(laborRows.reduce((sum, row) => sum + number(row.effective_hours ?? row.hours), 0)));
-  setText("#sheetLaborOtHours", cleanNumberDisplay(laborRows.reduce((sum, row) => sum + number(row.ot_hours), 0)));
+  setText("#sheetLaborOtHours", cleanNumberDisplay(laborRows.reduce((sum, row) => sum + laborOtPersonnelHours(row), 0)));
 
   setText("#costTotalPreview", money(summary.totalCost));
   setText("#quotedTotalPreview", money(summary.quotedPrice));
@@ -14863,7 +14880,7 @@ This removes it from the job documents list.`)) return;
     if (typeof setText === "function") {
       setText("#sheetLaborQty", cleanNumberDisplay(laborRows.reduce((sum, row) => sum + toNumber(row.qty), 0)));
       setText("#sheetLaborHours", cleanNumberDisplay(laborRows.reduce((sum, row) => sum + toNumber(row.effective_hours ?? row.hours), 0)));
-      setText("#sheetLaborOtHours", cleanNumberDisplay(laborRows.reduce((sum, row) => sum + toNumber(row.ot_hours), 0)));
+      setText("#sheetLaborOtHours", cleanNumberDisplay(laborRows.reduce((sum, row) => sum + laborOtPersonnelHours(row), 0)));
     }
 
     setMoneyText("#costTotalPreview", summary.totalCost);
@@ -16569,7 +16586,8 @@ This removes it from the job documents list.`)) return;
 
       const laborQty = laborRows.reduce((sum, row) => sum + n(row.qty), 0);
       const laborHours = laborRows.reduce((sum, row) => sum + n(row.effective_hours ?? row.hours), 0);
-      const laborOt = laborRows.reduce((sum, row) => sum + n(row.ot_hours), 0);
+      // QTY × OT hours per row, like the HOURS total (QTY × hours).
+      const laborOt = laborRows.reduce((sum, row) => sum + laborOtPersonnelHours(row), 0);
 
       // Equipment footer should only show equipment cost totals.
       // Do not total/display QTY, Hours, or Days in the equipment footer.
@@ -16837,12 +16855,12 @@ This removes it from the job documents list.`)) return;
   }
 
   /* --- Weeks ----------------------------------------------------------------
-     Weeks run Monday–Sunday, so a Saturday or Sunday shift is filed with the
-     work week it follows. A file uploaded on this page carries its week in its
-     external_id ("timesheet-week:<monday>:..."); any other timesheet file
-     (e.g. one uploaded from Job Details) is filed under the week it was
-     uploaded, since that is the only date it has. */
-  const WEEK_STARTS_ON = 1; // 0 = Sunday, 1 = Monday
+     Weeks run Tuesday–Monday (Darren, 2026-11-30: Monday ends the week); they
+     ran Monday–Sunday before. A file uploaded on this page carries its week
+     in its external_id ("timesheet-week:<week start>:..."); any other
+     timesheet file (e.g. one uploaded from Job Details) is filed under the
+     week it was uploaded, since that is the only date it has. */
+  const WEEK_STARTS_ON = 2; // 0 = Sunday, 1 = Monday, 2 = Tuesday
   const WEEK_UPLOAD_TAG = "timesheet-week:";
 
   function localDay(value) {
@@ -16884,8 +16902,15 @@ This removes it from the job documents list.`)) return;
   function uploadWeekStart(doc) {
     const externalId = String(doc?.external_id || "");
     if (externalId.startsWith(WEEK_UPLOAD_TAG)) {
-      const tagged = weekStartOf(externalId.slice(WEEK_UPLOAD_TAG.length, WEEK_UPLOAD_TAG.length + 10));
-      if (tagged) return tagged;
+      const tagDay = localDay(externalId.slice(WEEK_UPLOAD_TAG.length, WEEK_UPLOAD_TAG.length + 10));
+      if (tagDay) {
+        // Uploads from before 2026-11-30 are tagged with the Monday of a
+        // Monday–Sunday week. That week shares six days (Tue–Sun) with the
+        // Tuesday–Monday week starting the next day, so they go there. New
+        // tags are always a Tuesday, so a Monday tag can only be an old one.
+        if (tagDay.getDay() === 1) tagDay.setDate(tagDay.getDate() + 1);
+        return weekStartOf(isoDay(tagDay));
+      }
     }
     return weekStartOf(doc?.created_at || doc?.uploaded_at || doc?.last_synced_at);
   }
@@ -31145,6 +31170,22 @@ ${docs.length ? `
     `).join("");
   }
 
+  // PERSONNEL TOTAL's QTY, HOURS and OT HOURS, as the editor shows them:
+  // the QTYs, the HOURS column (person-hours, QTY × hours) and QTY × OT hours,
+  // each added up. Blank when zero, like the editor.
+  function laborTotalCells(labor) {
+    const cell = (value) => {
+      const rounded = Math.round(value * 100) / 100;
+      return `<td class="total-number">${rounded ? esc(numberCell(rounded)) : ""}</td>`;
+    };
+    const qty = sumBy(labor, "qty");
+    const hours = labor.reduce((total, item) => total + num(item.effective_hours ?? item.hours), 0);
+    const ot = labor.reduce((total, item) => total + laborOtPersonnelHours(item), 0);
+    return `${cell(qty)}${cell(hours)}<td></td>${cell(ot)}<td></td>`;
+  }
+
+  // The Markup % of MATERIALS AND ADDITIONAL is locked in the editor (grey);
+  // shown the same way here. Subcontractor markups stay red, as in the editor.
   function materialRows(items) {
     const rows = categoryItems(items, "materials");
     if (!rows.length) return emptyRows(4, 5);
@@ -31152,7 +31193,7 @@ ${docs.length ? `
       <tr class="sheet-cost-row">
         <td>${esc(item.description || "")}</td>
         <td>${moneyOutput(item.cost ?? item.cost_total)}</td>
-        <td class="red-head">${esc(numberCell(item.markup_percent))}${item.markup_percent !== undefined && item.markup_percent !== "" ? "%" : ""}</td>
+        <td class="locked-markup">${esc(numberCell(item.markup_percent))}${item.markup_percent !== undefined && item.markup_percent !== "" ? "%" : ""}</td>
         <td>${moneyOutput(item.quoted_total || item.cost_total)}</td>
         ${actionCell()}
       </tr>
@@ -31243,7 +31284,7 @@ ${docs.length ? `
                   <colgroup><col class="desc-col"><col class="qty-col"><col class="hours-col"><col class="money-col"><col class="hours-col"><col class="money-col"><col class="total-col"><col class="money-col"><col class="money-col"><col class="total-col"><col class="action-col"></colgroup>
                   <thead><tr class="section-row"><th colspan="11">PERSONNEL <button class="sheet-add-btn" type="button" tabindex="-1" aria-hidden="true">+ row</button></th></tr><tr><th></th><th>QTY</th><th>HOURS</th><th>COST</th><th>OT HOURS</th><th>OT COST</th><th>COST TOTAL</th><th>RATE</th><th>OT RATE</th><th>RATE TOTAL</th><th></th></tr></thead>
                   <tbody>${laborRows(items)}</tbody>
-                  <tfoot><tr class="total-row"><th>PERSONNEL TOTAL</th><td></td><td></td><td></td><td></td><td></td><td>${moneyOutput(sumBy(labor, "cost_total"))}</td><td></td><td></td><td>${moneyOutput(sumBy(labor, "quoted_total"))}</td><td></td></tr></tfoot>
+                  <tfoot><tr class="total-row"><th>PERSONNEL TOTAL</th>${laborTotalCells(labor)}<td>${moneyOutput(sumBy(labor, "cost_total"))}</td><td></td><td></td><td>${moneyOutput(sumBy(labor, "quoted_total"))}</td><td></td></tr></tfoot>
                 </table>
 
                 <table class="sheet-table equipment-table">
@@ -35392,7 +35433,7 @@ function on(selector, eventName, handler) {
 
    Each file goes to the "job-documents" storage bucket like every other
    upload, with a documents row whose external_id is
-   "timesheet-week:<monday>:<storage path>". That tag is what files it under
+   "timesheet-week:<week start (a Tuesday)>:<storage path>". That tag is what files it under
    its week in Saved Timesheets (installTimesheetJobFoldersAndEditingPatch).
    ========================================================================== */
 (function timesheetWeeklyUploads() {

@@ -11285,6 +11285,24 @@ select.status.approved,
   pointer-events: none !important;
 }
 
+/* PERSONNEL TOTAL's QTY / HOURS / OT HOURS, right-aligned like the editor's
+   totals and the money totals beside them. */
+#costTrackerPreviewContent .exact-edit-cost-tracker-view .labor-table tfoot td.total-number {
+  text-align: right;
+  padding-right: 4px !important;
+  font-weight: 700;
+}
+
+/* MATERIALS AND ADDITIONAL Markup % looks like the editor's locked cell
+   (.locked-rate): grey, not the red input colour. */
+#costTrackerPreviewContent .exact-edit-cost-tracker-view .materials-table td.locked-markup {
+  background: #eef2f7 !important;
+  color: #475569 !important;
+  font-weight: 600;
+  text-align: right;
+  padding-right: 4px !important;
+}
+
 #costTrackerPreviewContent .exact-edit-cost-tracker-view .desc-col { width: 19% !important; }
 #costTrackerPreviewContent .exact-edit-cost-tracker-view .qty-col { width: 5.5% !important; }
 #costTrackerPreviewContent .exact-edit-cost-tracker-view .hours-col { width: 7% !important; }
