@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
   <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
 
-  <link rel="stylesheet" href="styles.css?v=20261115-invoice-due" />
+  <link rel="stylesheet" href="styles.css?v=20261130-safety-category" />
 
   <!--
     Performance: Supabase is the only library needed for the app to start, so it
@@ -912,7 +912,10 @@ Account # __________</textarea>
                 <div id="financeDonutChart" class="finance-donut-chart"></div>
                 <ul class="finance-donut-legend">
                   <li><span><i class="finance-legend-dot seg-material" aria-hidden="true"></i>Material</span><strong id="financeExpMaterial">$0.00</strong><em id="financeExpMaterialPct">0%</em></li>
+                  <li><span><i class="finance-legend-dot seg-safety" aria-hidden="true"></i>Safety Equipment</span><strong id="financeExpSafety">$0.00</strong><em id="financeExpSafetyPct">0%</em></li>
                   <li><span><i class="finance-legend-dot seg-payroll" aria-hidden="true"></i>Payroll</span><strong id="financeExpPayroll">$0.00</strong><em id="financeExpPayrollPct">0%</em></li>
+                  <li><span><i class="finance-legend-dot seg-per_diem" aria-hidden="true"></i>Per Diem</span><strong id="financeExpPerDiem">$0.00</strong><em id="financeExpPerDiemPct">0%</em></li>
+                  <li><span><i class="finance-legend-dot seg-fuel" aria-hidden="true"></i>Fuel</span><strong id="financeExpFuel">$0.00</strong><em id="financeExpFuelPct">0%</em></li>
                   <li><span><i class="finance-legend-dot seg-monthly" aria-hidden="true"></i>Monthly / Recurring</span><strong id="financeExpMonthly">$0.00</strong><em id="financeExpMonthlyPct">0%</em></li>
                   <li><span><i class="finance-legend-dot seg-other" aria-hidden="true"></i>Other</span><strong id="financeExpOther">$0.00</strong><em id="financeExpOtherPct">0%</em></li>
                 </ul>
@@ -939,21 +942,30 @@ Account # __________</textarea>
               <label>Category
                 <select name="category" required>
                   <option value="material">Material</option>
+                  <option value="safety">Safety Equipment</option>
                   <option value="payroll">Payroll</option>
+                  <option value="fuel">Fuel</option>
                   <option value="monthly">Monthly / Recurring</option>
                   <option value="other">Other</option>
+                  <!-- Not pickable: Per Diem is filled in from Payroll. It shows
+                       only while a per diem expense is being edited. -->
+                  <option value="per_diem" disabled hidden>Per Diem</option>
                 </select>
               </label>
               <label>Amount ($)<input name="amount" type="number" step="0.01" min="0" required /></label>
               <label>Date<input name="expense_date" type="date" /></label>
-              <label class="expense-vendor-field">Vendor<input name="vendor" placeholder="Optional" /></label>
-              <!-- Payroll only: works out the pay from hours and per diem days. -->
-              <label class="payroll-employee-field hidden">Employee
-                <select name="payroll_employee_id"><option value="">Choose employee…</option></select>
+              <!-- Material and Monthly pick the vendor from a list (or Other, typed);
+                   the other categories type it. The text box holds the vendor that is saved. -->
+              <label class="expense-vendor-field" for="expenseVendorInput">Vendor
+                <select name="vendor_choice" id="expenseVendorChoice" class="hidden"></select>
+                <input name="vendor" id="expenseVendorInput" placeholder="Optional" />
               </label>
+              <!-- Payroll (and an edited Per Diem expense): the employee first, then
+                   hours and per diem days. Payroll saves the hours under Payroll
+                   and the days under Per Diem. -->
               <div class="payroll-calc hidden" id="payrollCalc" role="group" aria-label="Pay calculator">
-                <label class="payroll-job">Job
-                  <select name="payroll_job_id"><option value="">No job</option></select>
+                <label class="payroll-employee-field hidden">Employee
+                  <select name="payroll_employee_id"><option value="">Choose employee…</option></select>
                 </label>
                 <label class="payroll-hours">Hours<input name="payroll_hours" type="text" inputmode="decimal" autocomplete="off" placeholder="0" /></label>
                 <label class="payroll-days">Per Diem Days<input name="payroll_per_diem_days" type="text" inputmode="decimal" autocomplete="off" placeholder="0" /></label>
@@ -1034,6 +1046,6 @@ Account # __________</textarea>
   </dialog>
 
 
-  <script defer src="app.js?v=20261120-tubewrap-2-3"></script>
+  <script defer src="app.js?v=20261130-safety-category"></script>
 </body>
 </html>

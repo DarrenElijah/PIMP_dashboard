@@ -12609,7 +12609,10 @@ input[type="search"] {
 }
 
 .fdc-material { stroke: var(--brand); }
+.fdc-safety { stroke: #dc2626; }
 .fdc-payroll { stroke: #009e73; }
+.fdc-per_diem { stroke: #a3488a; }
+.fdc-fuel { stroke: #1f2937; }
 .fdc-monthly { stroke: #d97706; }
 .fdc-other { stroke: var(--muted); }
 
@@ -12696,13 +12699,22 @@ input[type="search"] {
 /* One shared category palette for chart segments, legend dots, and badges.
    Dark-on-light pairs chosen for WCAG AA contrast. Payroll uses the
    Okabe-Ito bluish green (#009e73) instead of purple so it stays
-   distinguishable from the material blue under red-green color blindness. */
+   distinguishable from the material blue under red-green color blindness.
+   Per Diem uses a darkened Okabe-Ito reddish purple (#a3488a, 5:1 on white),
+   away from both the payroll green and the monthly orange. Fuel is near-black
+   (#1f2937): every hue left is too close to one in use, and lightness keeps
+   it apart from all of them (and from the mid grey of Other) for every kind
+   of color blindness. Safety Equipment is safety red (#dc2626, 4.8:1 on
+   white), darker than the monthly orange. */
 .seg-income { background: var(--brand); }
 .seg-expense { background: var(--warning); }
 .seg-paid { background: var(--success); }
 .seg-outstanding { background: var(--warning); }
 .seg-material { background: var(--brand); }
+.seg-safety { background: #dc2626; }
 .seg-payroll { background: #009e73; }
+.seg-per_diem { background: #a3488a; }
+.seg-fuel { background: #1f2937; }
 .seg-monthly { background: #d97706; }
 .seg-other { background: var(--muted); }
 
@@ -12771,7 +12783,10 @@ input[type="search"] {
 }
 
 .expense-badge.expense-material { background: var(--brand-soft); color: var(--brand-dark); border-color: #bfdbfe; }
+.expense-badge.expense-safety { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
 .expense-badge.expense-payroll { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+.expense-badge.expense-per_diem { background: #fdf2f8; color: #86325f; border-color: #f5c6de; }
+.expense-badge.expense-fuel { background: #1f2937; color: #ffffff; border-color: #1f2937; }
 .expense-badge.expense-monthly { background: var(--warning-bg); color: #92400e; border-color: #fde68a; }
 .expense-badge.expense-other { background: #f1f5f9; color: #334155; border-color: var(--line-strong); }
 
@@ -12783,6 +12798,15 @@ input[type="search"] {
 
 .expenses-table .table-actions .link-btn + .link-btn {
   margin-left: 10px;
+}
+
+/* An expense with no receipt leaves the Receipt cell blank. On phones the
+   rows become cards, so the blank cell is dropped instead of leaving a gap
+   (!important: the phone table rules set td.table-actions to grid !important). */
+@media (max-width: 900px) {
+  .expenses-table td.receipt-cell:empty {
+    display: none !important;
+  }
 }
 
 /* --- Compact, collapsible expense category groups (Finances tab) --- */
@@ -14210,6 +14234,7 @@ body.material-picker-open {
 
 /* ==========================================================================
    Finances: payroll pay calculator in the expense form (Payroll category).
+   The employee is picked first (top left); there is no job picker.
    Hours × the employee's pay rate + per diem days × their per diem rate fills
    Amount. The rates come from the Employees page and are shown read-only in
    the summary card. Columns follow the expense form grid: 4 wide (inputs on
@@ -14220,7 +14245,7 @@ body.material-picker-open {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   grid-template-areas:
-    "job job sum sum"
+    "emp emp sum sum"
     "hours days sum sum";
   gap: 13px;
   align-items: end;
@@ -14234,7 +14259,14 @@ body.material-picker-open {
   display: none !important;
 }
 
-#expenseForm .payroll-job { grid-area: job; }
+/* Fields line up at the top (forms elsewhere line up at the bottom), so the
+   "Other" vendor box can hang under the vendor list without pushing the
+   Category / Amount / Date labels down. */
+#expenseForm .form-grid {
+  align-items: start;
+}
+
+#expenseForm .payroll-employee-field { grid-area: emp; }
 #expenseForm .payroll-hours { grid-area: hours; }
 #expenseForm .payroll-days { grid-area: days; }
 #expenseForm .payroll-summary { grid-area: sum; }
@@ -14352,7 +14384,7 @@ body.material-picker-open {
   #expenseForm .payroll-calc {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-areas:
-      "job job"
+      "emp emp"
       "hours days"
       "sum sum";
   }
@@ -14361,8 +14393,34 @@ body.material-picker-open {
 @media (max-width: 640px) {
   #expenseForm .payroll-calc {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: "job" "hours" "days" "sum";
+    grid-template-areas: "emp" "hours" "days" "sum";
     padding: 12px;
+  }
+}
+
+/* Per Diem category: the same calculator without Hours. */
+#expenseForm .payroll-calc.is-per-diem .payroll-hours {
+  display: none;
+}
+
+#expenseForm .payroll-calc.is-per-diem {
+  grid-template-areas:
+    "emp emp sum sum"
+    "days days sum sum";
+}
+
+@media (max-width: 1180px) {
+  #expenseForm .payroll-calc.is-per-diem {
+    grid-template-areas:
+      "emp emp"
+      "days days"
+      "sum sum";
+  }
+}
+
+@media (max-width: 640px) {
+  #expenseForm .payroll-calc.is-per-diem {
+    grid-template-areas: "emp" "days" "sum";
   }
 }
 

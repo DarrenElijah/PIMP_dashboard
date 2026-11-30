@@ -676,14 +676,60 @@ function renderStats() {
 
 const EXPENSE_CATEGORIES = [
   { value: "material", label: "Material" },
+  { value: "safety", label: "Safety Equipment" },
   { value: "payroll", label: "Payroll" },
+  { value: "per_diem", label: "Per Diem" },
+  { value: "fuel", label: "Fuel" },
   { value: "monthly", label: "Monthly" },
   { value: "other", label: "Other" }
 ];
+// The sections, in the order the page lists them.
+const EXPENSE_CATEGORY_ORDER = EXPENSE_CATEGORIES.map((item) => item.value);
+
+function normalizeExpenseCategoryValue(value) {
+  const key = String(value || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (key === "perdiem") return "per_diem";
+  if (key === "safety_equipment") return "safety";
+  return key;
+}
 
 function expenseCategoryLabel(value) {
-  const found = EXPENSE_CATEGORIES.find((item) => item.value === String(value || "").toLowerCase());
+  const found = EXPENSE_CATEGORIES.find((item) => item.value === normalizeExpenseCategoryValue(value));
   return found ? found.label : "Other";
+}
+
+// A payroll note whose breakdown line is per diem days only.
+const FINANCE_PER_DIEM_ONLY_RE = /^(?:Job .+? · )?[\d.,]+ per diem days? @ \$[\d.,]+\/day$/;
+
+// True when an expense stored as Payroll or Other is really per diem:
+// - a breakdown with per diem days and no hours, or a first line "Per diem";
+// - a typed note or vendor that says per diem and nothing about hours or pay.
+function financeLooksLikePerDiem(row) {
+  const note = String(row?.note || "");
+  const firstLine = note.split("\n")[0].trim();
+  // A per diem breakdown, or the "Per diem" line a save writes when the
+  // database refuses the per_diem category.
+  if (FINANCE_PER_DIEM_ONLY_RE.test(firstLine) || /^per diem$/i.test(firstLine)) return true;
+  const text = `${row?.vendor || ""} ${note}`;
+  return /per\s*-?\s*diem/i.test(text) && !/\b(?:hrs?|hours?|wages?|salary|pay|labor|ot)\b|\+|\bincl/i.test(text);
+}
+
+// The section an expense is counted and listed under. Per diem is saved with
+// the "per_diem" category, but it can also be stored as "payroll": entries
+// made before the Per Diem section existed, and a database whose category
+// column only takes the older names (the save falls back to "payroll" then).
+// Fuel likewise falls back to "other" with a first note line "Fuel".
+// Safety Equipment (its own category since 2026-11-30, before that a Material
+// vendor) is a Material expense whose vendor or first note line is
+// "Safety Equipment" when it isn't stored as "safety".
+function financeExpenseCategory(row) {
+  const key = normalizeExpenseCategoryValue(row?.category || "other");
+  if (key === "per_diem" || key === "fuel" || key === "safety") return key;
+  if ((key === "payroll" || key === "other") && financeLooksLikePerDiem(row)) return "per_diem";
+  const firstLine = String(row?.note || "").split("\n")[0].trim();
+  if (key === "other" && /^fuel$/i.test(firstLine)) return "fuel";
+  if (key === "material" && (/^safety equipment$/i.test(String(row?.vendor || "").trim()) || /^safety equipment$/i.test(firstLine))) return "safety";
+  return EXPENSE_CATEGORY_ORDER.includes(key) ? key : "other";
 }
 
 function invoiceStatusRaw(invoice) {
@@ -784,11 +830,9 @@ function financeExpensesTotal(bounds = null) {
 }
 
 function financeExpensesByCategory(bounds = null) {
-  const totals = { material: 0, payroll: 0, monthly: 0, other: 0 };
+  const totals = Object.fromEntries(EXPENSE_CATEGORY_ORDER.map((key) => [key, 0]));
   financeFilteredExpenses(bounds).forEach((row) => {
-    const key = String(row.category || "other").toLowerCase();
-    if (totals[key] === undefined) totals.other += number(row.amount);
-    else totals[key] += number(row.amount);
+    totals[financeExpenseCategory(row)] += number(row.amount);
   });
   return totals;
 }
@@ -948,7 +992,10 @@ function financeDonutSVG(byCategory, total) {
   const circumference = 2 * Math.PI * r;
   const order = [
     ["material", "Material"],
+    ["safety", "Safety Equipment"],
     ["payroll", "Payroll"],
+    ["per_diem", "Per Diem"],
+    ["fuel", "Fuel"],
     ["monthly", "Monthly / Recurring"],
     ["other", "Other"]
   ];
@@ -1008,12 +1055,18 @@ function renderFinances() {
   setText("#financePaid", money(paidIncome));
   setText("#financeOutstanding", money(outstandingIncome));
   setText("#financeExpMaterial", money(byCategory.material));
+  setText("#financeExpSafety", money(byCategory.safety));
   setText("#financeExpPayroll", money(byCategory.payroll));
+  setText("#financeExpPerDiem", money(byCategory.per_diem));
+  setText("#financeExpFuel", money(byCategory.fuel));
   setText("#financeExpMonthly", money(byCategory.monthly));
   setText("#financeExpOther", money(byCategory.other));
   const pctOf = (value) => (expenses > 0 ? `${((value / expenses) * 100).toFixed(1)}%` : "0%");
   setText("#financeExpMaterialPct", pctOf(byCategory.material));
+  setText("#financeExpSafetyPct", pctOf(byCategory.safety));
   setText("#financeExpPayrollPct", pctOf(byCategory.payroll));
+  setText("#financeExpPerDiemPct", pctOf(byCategory.per_diem));
+  setText("#financeExpFuelPct", pctOf(byCategory.fuel));
   setText("#financeExpMonthlyPct", pctOf(byCategory.monthly));
   setText("#financeExpOtherPct", pctOf(byCategory.other));
   setText("#financeTrendCaption", `${rangeLabel} · ${mode === "paid" ? "paid" : "billed"} income`);
@@ -1099,19 +1152,16 @@ function renderFinances() {
     return;
   }
 
-  // Group expenses by category (Material, Payroll, Monthly, Other), then sort
-  // each group by date newest-first. Each category is a collapsible header row
-  // so the tab stays short: the header always shows the item count and
-  // subtotal; the line items only appear once the user expands the category.
-  const CATEGORY_ORDER = ["material", "payroll", "monthly", "other"];
-  const normalizeCat = (category) => {
-    const key = String(category || "other").toLowerCase();
-    return CATEGORY_ORDER.includes(key) ? key : "other";
-  };
+  // Group expenses by category (Material, Safety Equipment, Payroll, Per Diem,
+  // Fuel, Monthly, Other),
+  // then sort each group by date newest-first. Each category is a collapsible
+  // header row so the tab stays short: the header always shows the item count
+  // and subtotal; the line items only appear once the user expands the category.
+  const CATEGORY_ORDER = EXPENSE_CATEGORY_ORDER;
 
   const groups = new Map();
   allExpenses.forEach((row) => {
-    const key = normalizeCat(row.category);
+    const key = financeExpenseCategory(row);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(row);
   });
@@ -1131,7 +1181,7 @@ function renderFinances() {
     const receiptCell = financeExpenseHasReceipt(row)
       ? `<button class="link-btn" type="button" data-view-receipt="${id}">View</button>` +
         `<button class="link-btn" type="button" data-download-receipt="${id}">Download</button>`
-      : '<span class="tiny">No file</span>';
+      : ""; // no receipt: the cell stays blank
     return `<tr class="finance-expense-row">
       <td>${dateText}</td>
       <td class="money-cell">${amountText}</td>
@@ -32138,7 +32188,7 @@ function on(selector, eventName, handler) {
 
 /* ============================================================================
    FINANCES PAGE — expense receipts + true profit
-   Company-wide expenses (material / payroll / monthly / other). Each expense
+   Company-wide expenses (material / safety equipment / payroll / per diem / fuel / monthly / other). Each expense
    can carry a scanned receipt (reuses the "job-documents" storage bucket) and a
    dollar total. Income comes from invoices; the page shows True Profit and a
    billed/paid toggle. Self-contained per the layered-patch convention.
@@ -32155,9 +32205,10 @@ function on(selector, eventName, handler) {
   }
 
   /* --- Payroll pay calculator ------------------------------------------------
-     With the Payroll category, the Vendor box gives way to an Employee picker
-     and a calculator appears: optional job, hours and per diem days. The pay
-     rate and per diem rate are not typed here: they come from the employee's
+     With the Payroll category, the Vendor box gives way to the calculator:
+     the employee first, then hours and per diem days (no job picker since
+     2026-11-30; older notes' "Job …" part is kept when they're edited). The
+     pay rate and per diem rate are not typed here: they come from the employee's
      record on the Employees page (shown read-only, with a button to open the
      employee when one is missing). Hours are the week's hours: the first 40
      are paid at the pay rate and every hour past 40 at 1.5× it (overtime).
@@ -32165,11 +32216,22 @@ function on(selector, eventName, handler) {
      + days × per diem rate, and it fills Amount, which stays read-only while
      hours or days are filled.
 
+     Per diem is its own section (category "per_diem"), filled in from
+     Payroll: a Payroll entry with both hours and per diem days is saved as
+     two expenses, the hours under Payroll and the days under Per Diem. Per
+     Diem can't be picked as a category (its option is disabled and hidden);
+     it shows only while a per diem expense is edited, with the same
+     calculator minus Hours. Payroll entries saved before this with per diem
+     days are split (or moved) once, by movePerDiemOutOfPayroll below.
+
      The expenses table has no columns for these, so they are saved as text:
      Vendor is the employee's name, and the note's first line is the breakdown,
-       "Job 008-26 · 40 hrs @ $32.00/hr + 3 per diem days @ $125.00/day"
-       "40 hrs @ $35.00/hr + 5 OT hrs @ $52.50/hr"   (over 40 hours)
-     followed by anything typed in Note. Editing the expense reads the line
+       "Job 008-26 · 40 hrs @ $32.00/hr"                (Payroll)
+       "40 hrs @ $35.00/hr + 5 OT hrs @ $52.50/hr"      (Payroll, over 40 hours)
+       "Job 008-26 · 3 per diem days @ $125.00/day"     (Per Diem)
+     followed by anything typed in Note. Older notes can have both parts on one
+     line, "... hrs @ $32.00/hr + 3 per diem days @ $125.00/day", and still
+     parse. Editing the expense reads the line
      back and keeps the rates it was saved with, so reopening an old expense
      after a raise doesn't reprice it. An expense saved before overtime was
      added ("45 hrs @ $35.00/hr") likewise stays at one rate. Picking an
@@ -32195,11 +32257,6 @@ function on(selector, eventName, handler) {
     return String(employee?.full_name || employee?.email || "Unnamed employee").trim();
   }
 
-  // The job as the breakdown names it: its number, or its name if it has none.
-  function payrollJobToken(job) {
-    return String(job?.job_number || job?.job_name || "").trim();
-  }
-
   // A typed hour or day amount. Blank or unreadable = null.
   function payrollNumber(value) {
     const text = String(value ?? "").replace(/,/g, "").trim();
@@ -32221,8 +32278,14 @@ function on(selector, eventName, handler) {
   const rateText = (value) =>
     `$${Number(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 3 })}`;
 
+  // "payroll" or "per_diem" when the form shows the calculator, else "".
+  function payKind(form) {
+    const category = normalizeExpenseCategoryValue(payrollField(form, "category")?.value);
+    return category === "payroll" || category === "per_diem" ? category : "";
+  }
+
   function isPayrollForm(form) {
-    return String(payrollField(form, "category")?.value || "").toLowerCase() === "payroll";
+    return Boolean(payKind(form));
   }
 
   // Rates an edited expense was saved with, kept on the calculator element
@@ -32241,19 +32304,14 @@ function on(selector, eventName, handler) {
 
   function readPayroll(form) {
     const employeeSelect = payrollField(form, "payroll_employee_id");
-    const jobSelect = payrollField(form, "payroll_job_id");
     const employeeId = employeeSelect?.value || "";
     const employee = findEmployeeRow(employeeId);
     const employeeName = employee
       ? employeeLabel(employee)
       : employeeId === SAVED_OPTION ? String(employeeSelect.selectedOptions?.[0]?.dataset.savedName || "").trim() : "";
-    const jobId = jobSelect?.value || "";
-    const job = jobId && jobId !== SAVED_OPTION
-      ? (state.data.jobs || []).find((row) => String(row.id) === String(jobId)) || null
-      : null;
-    const jobToken = job
-      ? payrollJobToken(job)
-      : jobId === SAVED_OPTION ? String(jobSelect.selectedOptions?.[0]?.dataset.savedToken || "").trim() : "";
+    // There is no job picker (removed 2026-11-30). An older expense edited
+    // here keeps the job its note already names.
+    const jobToken = String(savedRates(form).savedJob || "").trim();
 
     // Rates: the employee's record, unless this expense was saved with its own.
     const saved = savedRates(form);
@@ -32265,7 +32323,10 @@ function on(selector, eventName, handler) {
     const payRate = (payRateSaved ? Number(saved.savedPayRate) : currentPayRate) || 0;
     const perDiemRate = (perDiemRateSaved ? Number(saved.savedPerDiemRate) : currentPerDiemRate) || 0;
 
-    const typed = (name) => String(payrollField(form, name)?.value || "").trim();
+    // The Per Diem category has no Hours (the box is hidden and ignored).
+    const kind = payKind(form);
+    const perDiemOnly = kind === "per_diem";
+    const typed = (name) => (perDiemOnly && name === "payroll_hours" ? "" : String(payrollField(form, name)?.value || "").trim());
     const hours = round2(payrollNumber(typed("payroll_hours")) || 0);
     const days = round2(payrollNumber(typed("payroll_per_diem_days")) || 0);
 
@@ -32277,7 +32338,12 @@ function on(selector, eventName, handler) {
     const overtimeRate = round3(payRate * OVERTIME_MULTIPLIER);
     const regularPay = round2(regularHours * payRate);
     const overtimePay = round2(overtimeHours * overtimeRate);
+    // Saved as separate expenses, so the total is the sum of the two amounts.
+    const hoursPay = round2(regularHours * payRate + overtimeHours * overtimeRate);
+    const perDiemPay = round2(days * perDiemRate);
     return {
+      kind,
+      perDiemOnly,
       employee,
       employeeName,
       jobToken,
@@ -32295,9 +32361,9 @@ function on(selector, eventName, handler) {
       currentPerDiemRate,
       regularPay,
       overtimePay,
-      hoursPay: round2(regularHours * payRate + overtimeHours * overtimeRate),
-      perDiemPay: round2(days * perDiemRate),
-      total: round2(regularHours * payRate + overtimeHours * overtimeRate + days * perDiemRate),
+      hoursPay,
+      perDiemPay,
+      total: round2(hoursPay + perDiemPay),
       // Anything typed in Hours or Per Diem Days puts the calculator in charge of Amount.
       used: Boolean(typed("payroll_hours") || typed("payroll_per_diem_days"))
     };
@@ -32306,8 +32372,8 @@ function on(selector, eventName, handler) {
   // What stops a payroll expense from saving, or "".
   function payrollProblem(calc) {
     if (!calc.used) return "";
-    if (!calc.employeeName) return "Choose the employee this pay is for.";
-    if (!calc.hours && !calc.days) return "Enter the hours or per diem days worked.";
+    if (!calc.employeeName) return calc.perDiemOnly ? "Choose the employee this per diem is for." : "Choose the employee this pay is for.";
+    if (!calc.hours && !calc.days) return calc.perDiemOnly ? "Enter the per diem days." : "Enter the hours or per diem days worked.";
     const missing = [];
     if (calc.hours && !calc.payRate) missing.push("pay rate");
     if (calc.days && !calc.perDiemRate) missing.push("per diem rate");
@@ -32317,15 +32383,17 @@ function on(selector, eventName, handler) {
       : `This expense has no saved ${missing.join(" or ")} for ${calc.employeeName}.`;
   }
 
-  function payrollBreakdown(calc) {
+  // The note's first line. `part` "hours" or "days" writes only that part
+  // (Payroll and Per Diem are saved as separate expenses).
+  function payrollBreakdown(calc, part = "") {
     const parts = [];
-    if (calc.hours) {
+    if (calc.hours && part !== "days") {
       parts.push(`${countText(calc.regularHours)} ${calc.regularHours === 1 ? "hr" : "hrs"} @ ${rateText(calc.payRate)}/hr`);
       if (calc.overtimeHours) {
         parts.push(`${countText(calc.overtimeHours)} OT ${calc.overtimeHours === 1 ? "hr" : "hrs"} @ ${rateText(calc.overtimeRate)}/hr`);
       }
     }
-    if (calc.days) parts.push(`${countText(calc.days)} per diem ${calc.days === 1 ? "day" : "days"} @ ${rateText(calc.perDiemRate)}/day`);
+    if (calc.days && part !== "hours") parts.push(`${countText(calc.days)} per diem ${calc.days === 1 ? "day" : "days"} @ ${rateText(calc.perDiemRate)}/day`);
     if (!parts.length) return "";
     return `${calc.jobToken ? `Job ${calc.jobToken} · ` : ""}${parts.join(" + ")}`;
   }
@@ -32356,7 +32424,7 @@ function on(selector, eventName, handler) {
     };
   }
 
-  // A name or job kept on a saved expense that no longer matches a record.
+  // An employee name kept on a saved expense that no longer matches a record.
   function setSavedOption(select, label, data) {
     if (!select) return;
     let option = select.querySelector(`option[value="${SAVED_OPTION}"]`);
@@ -32373,9 +32441,11 @@ function on(selector, eventName, handler) {
   function clearSavedOptions(form) {
     form?.querySelectorAll(`#payrollCalc option[value="${SAVED_OPTION}"], .payroll-employee-field option[value="${SAVED_OPTION}"]`)
       .forEach((option) => option.remove());
+    // The job an edited expense's note named (see readPayroll).
+    delete savedRates(form).savedJob;
   }
 
-  // Rebuilds the employee and job lists when the data behind them changed.
+  // Rebuilds the employee list when the data behind it changed.
   // Inactive employees are left out unless one is already picked.
   function refreshPayrollOptions(form) {
     const fill = (select, firstLabel, rows) => {
@@ -32398,15 +32468,14 @@ function on(selector, eventName, handler) {
       .filter((row) => String(row.status || "active").toLowerCase() !== "inactive" || String(row.id) === pickedEmployee)
       .map((row) => [String(row.id), employeeLabel(row)])
       .sort((a, b) => a[1].localeCompare(b[1])));
-
-    fill(payrollField(form, "payroll_job_id"), "No job", (state.data.jobs || [])
-      .map((job) => [String(job.id), `${job.job_number || "No #"} — ${job.job_name || "Untitled"}`]));
   }
 
   function payrollSummaryHtml(calc) {
     const esc = financeEscape;
     if (!calc.employeeName) {
-      return `<p class="payroll-hint">Choose an employee. Their pay rate and per diem rate come from the Employees page.</p>`;
+      return calc.perDiemOnly
+        ? `<p class="payroll-hint">Choose an employee. Their per diem rate comes from the Employees page.</p>`
+        : `<p class="payroll-hint">Choose an employee. Their pay rate and per diem rate come from the Employees page.</p>`;
     }
 
     // The employee's rates, read-only.
@@ -32416,7 +32485,9 @@ function on(selector, eventName, handler) {
     const overtimeRate = calc.payRate && !calc.noOvertime
       ? `<span>Overtime <strong>${esc(rateText(calc.overtimeRate))}/hr</strong></span>`
       : "";
-    let html = `<div class="payroll-rates">${rate("Pay rate", calc.payRate, "hr")}${overtimeRate}${rate("Per diem", calc.perDiemRate, "day")}</div>`;
+    let html = calc.perDiemOnly
+      ? `<div class="payroll-rates">${rate("Per diem", calc.perDiemRate, "day")}</div>`
+      : `<div class="payroll-rates">${rate("Pay rate", calc.payRate, "hr")}${overtimeRate}${rate("Per diem", calc.perDiemRate, "day")}</div>`;
 
     // Editing an expense whose employee has had a rate change since.
     const changed = [];
@@ -32431,7 +32502,9 @@ function on(selector, eventName, handler) {
     }
 
     if (!calc.used) {
-      return `${html}<p class="payroll-hint">Enter the week's hours and the per diem days. Hours past ${OVERTIME_AFTER_HOURS} are paid at 1.5× the pay rate. The pay fills in Amount.</p>`;
+      return calc.perDiemOnly
+        ? `${html}<p class="payroll-hint">Enter the per diem days. The per diem fills in Amount.</p>`
+        : `${html}<p class="payroll-hint">Enter the week's hours and the per diem days. Hours past ${OVERTIME_AFTER_HOURS} are paid at 1.5× the pay rate. The pay fills in Amount, and the per diem days are saved under Per Diem.</p>`;
     }
 
     const line = (label, value, cls = "") =>
@@ -32444,7 +32517,10 @@ function on(selector, eventName, handler) {
       html += line(`${esc(countText(calc.hours))} ${calc.hours === 1 ? "hr" : "hrs"} × ${rateLabel(calc.payRate)}`, calc.hoursPay);
     }
     if (calc.days) html += line(`${esc(countText(calc.days))} per diem ${calc.days === 1 ? "day" : "days"} × ${calc.perDiemRate ? esc(rateText(calc.perDiemRate)) : "—"}`, calc.perDiemPay);
-    html += line("Total pay", calc.total, "payroll-total");
+    html += line(calc.perDiemOnly ? "Total per diem" : "Total pay", calc.total, "payroll-total");
+    if (calc.hours && calc.days) {
+      html += `<p class="payroll-note">Saved as two expenses: ${esc(money(calc.hoursPay))} under Payroll and ${esc(money(calc.perDiemPay))} under Per Diem.</p>`;
+    }
 
     // A missing rate: say so, with a way to add it.
     const missingField = calc.hours && !calc.payRate ? "pay_rate" : calc.days && !calc.perDiemRate ? "per_diem_rate" : "";
@@ -32488,27 +32564,82 @@ function on(selector, eventName, handler) {
     }
   }
 
+  /* --- Vendor list for Material and Monthly -----------------------------------
+     Material and Monthly pick the vendor from a list, or "Other" to type one.
+     The text box (name="vendor") always holds the vendor that is saved: a
+     pick from the list copies into it (hidden), and "Other" shows it to type
+     in. The list is set from that box each time, so an edited expense, a
+     reset form or a category change shows the right choice. Other and
+     Payroll have no list. */
+  const EXPENSE_VENDORS = {
+    // "Safety Equipment" left this list on 2026-11-30 to become its own category.
+    material: ["Bertrem", "Sun City", "Insu W Rapid", "ASCO"],
+    monthly: ["Barco-Fleet", "Milam Insurance", "Mighty Wash"]
+  };
+  const OTHER_VENDOR = "__other__";
+
+  function vendorList(form) {
+    return EXPENSE_VENDORS[normalizeExpenseCategoryValue(payrollField(form, "category")?.value)] || null;
+  }
+
+  // Writes only what differs (a page-wide observer counts every write).
+  function syncVendorField(form) {
+    const choice = payrollField(form, "vendor_choice");
+    const input = payrollField(form, "vendor");
+    if (!choice || !input) return;
+    const list = vendorList(form);
+    const label = choice.closest("label");
+
+    if (!list) {
+      choice.classList.toggle("hidden", true);
+      input.classList.toggle("hidden", false);
+      if (input.placeholder !== "Optional") input.placeholder = "Optional";
+      if (label && label.htmlFor !== input.id) label.htmlFor = input.id;
+      return;
+    }
+
+    const key = list.join("|");
+    if (choice.dataset.vendorList !== key) {
+      choice.innerHTML = `<option value="">Choose vendor…</option>` +
+        list.map((name) => `<option value="${financeEscape(name)}">${financeEscape(name)}</option>`).join("") +
+        `<option value="${OTHER_VENDOR}">Other</option>`;
+      choice.dataset.vendorList = key;
+    }
+    const typed = input.value.trim();
+    const match = list.find((name) => name.toLowerCase() === typed.toLowerCase());
+    const next = match || (typed || choice.value === OTHER_VENDOR ? OTHER_VENDOR : "");
+    if (choice.value !== next) choice.value = next;
+    if (match && input.value !== match) input.value = match;
+    const other = next === OTHER_VENDOR;
+    choice.classList.toggle("hidden", false);
+    input.classList.toggle("hidden", !other);
+    if (input.placeholder !== "Type the vendor") input.placeholder = "Type the vendor";
+    if (label && label.htmlFor !== choice.id) label.htmlFor = choice.id;
+  }
+
   function syncPayrollSection(form) {
     if (!form) return;
     const payroll = isPayrollForm(form);
     form.querySelector(".expense-vendor-field")?.classList.toggle("hidden", payroll);
     form.querySelector(".payroll-employee-field")?.classList.toggle("hidden", !payroll);
     form.querySelector("#payrollCalc")?.classList.toggle("hidden", !payroll);
+    // Per Diem: the same calculator without Hours.
+    form.querySelector("#payrollCalc")?.classList.toggle("is-per-diem", payKind(form) === "per_diem");
     if (payroll) refreshPayrollOptions(form);
+    syncVendorField(form);
     updatePayrollCalc(form);
   }
 
-  // Edit: put a saved payroll expense's employee, job, hours and rates back.
+  // Edit: put a saved payroll or per diem expense's employee, job, hours and rates back.
   function loadPayrollIntoForm(form, expense) {
     clearSavedOptions(form);
     clearSavedRates(form);
     PAYROLL_INPUTS.forEach((name) => { const field = payrollField(form, name); if (field) field.value = ""; });
     const employeeSelect = payrollField(form, "payroll_employee_id");
-    const jobSelect = payrollField(form, "payroll_job_id");
     if (employeeSelect) employeeSelect.value = "";
-    if (jobSelect) jobSelect.value = "";
 
-    if (String(expense?.category || "").toLowerCase() === "payroll") {
+    const section = expense ? financeExpenseCategory(expense) : "";
+    if (section === "payroll" || section === "per_diem") {
       const name = String(expense.vendor || "").trim();
       const employee = name
         ? (state.data.employees || []).find((row) => employeeLabel(row).toLowerCase() === name.toLowerCase())
@@ -32538,16 +32669,8 @@ function on(selector, eventName, handler) {
         if (parsed.hours > OVERTIME_AFTER_HOURS && !parsed.overtimeHours) saved.savedNoOvertime = "1";
         const noteField = payrollField(form, "note");
         if (noteField) noteField.value = parsed.rest;
-        if (parsed.jobToken && jobSelect) {
-          const job = (state.data.jobs || []).find((row) => String(row.job_number || "").trim() === parsed.jobToken)
-            || (state.data.jobs || []).find((row) => payrollJobToken(row) === parsed.jobToken);
-          if (job) {
-            refreshPayrollOptions(form);
-            jobSelect.value = String(job.id);
-          } else {
-            setSavedOption(jobSelect, `Job ${parsed.jobToken}`, { savedToken: parsed.jobToken });
-          }
-        }
+        // No job picker any more: keep the job the note names, written back on save.
+        if (parsed.jobToken) saved.savedJob = parsed.jobToken;
       }
     }
     syncPayrollSection(form);
@@ -32565,7 +32688,7 @@ function on(selector, eventName, handler) {
   }
 
   // Insert an expense, dropping optional columns if the schema is older.
-  async function insertExpense(record) {
+  async function insertExpenseRow(record) {
     const attempts = [
       record,
       { category: record.category, amount: record.amount, expense_date: record.expense_date, storage_bucket: record.storage_bucket, storage_path: record.storage_path },
@@ -32586,9 +32709,59 @@ function on(selector, eventName, handler) {
     throw lastError || new Error("Could not save the expense.");
   }
 
+  /* The newer categories, "per_diem", "fuel" and "safety". A database whose
+     category column only takes the older names (a check constraint or an
+     enum) refuses them. They are then saved under an older category with a
+     note (or vendor) that still says what they are, and financeExpenseCategory
+     lists them in the right section:
+     - per diem as "payroll", its note a per diem breakdown or first line "Per diem";
+     - fuel as "other", its note's first line "Fuel";
+     - safety equipment as "material", its vendor or first note line "Safety Equipment".
+     A refusal is remembered for the rest of the visit, so later saves don't
+     ask the database twice. */
+  const CATEGORY_FALLBACKS = {
+    per_diem: { category: "payroll", marker: "Per diem" },
+    fuel: { category: "other", marker: "Fuel" },
+    safety: { category: "material", marker: "Safety Equipment" }
+  };
+  const refusedCategories = new Set();
+
+  function isCategoryRefusal(error) {
+    return /category|per_diem|fuel|safety|check constraint|enum/i.test(String(error?.message || error || ""));
+  }
+
+  function fallbackRecord(record) {
+    const fallback = { ...record, category: CATEGORY_FALLBACKS[record.category].category };
+    if (financeExpenseCategory(fallback) !== record.category) {
+      const marker = CATEGORY_FALLBACKS[record.category].marker;
+      fallback.note = record.note ? `${marker}\n${record.note}` : marker;
+    }
+    return fallback;
+  }
+
+  async function withCategoryFallback(record, save) {
+    if (!CATEGORY_FALLBACKS[record.category]) return save(record);
+    if (refusedCategories.has(record.category)) return save(fallbackRecord(record));
+    try {
+      return await save(record);
+    } catch (error) {
+      if (!isCategoryRefusal(error)) throw error;
+      refusedCategories.add(record.category);
+      return save(fallbackRecord(record));
+    }
+  }
+
+  function insertExpense(record) {
+    return withCategoryFallback(record, insertExpenseRow);
+  }
+
+  function updateExpense(id, record) {
+    return withCategoryFallback(record, (attempt) => updateExpenseRow(id, attempt));
+  }
+
   // Update an expense, dropping optional columns if the schema is older
   // (mirrors insertExpense). Storage fields are only sent when they changed.
-  async function updateExpense(id, record) {
+  async function updateExpenseRow(id, record) {
     const core = { category: record.category, amount: record.amount, expense_date: record.expense_date };
     const attempts = [record];
     if ("storage_path" in record) attempts.push({ ...core, storage_bucket: record.storage_bucket, storage_path: record.storage_path });
@@ -32620,7 +32793,8 @@ function on(selector, eventName, handler) {
       if (field) field.value = value;
     };
     setField("record_id", expense.id);
-    setField("category", String(expense.category || "other").toLowerCase());
+    // The section it is listed under (per diem can be stored as "payroll").
+    setField("category", financeExpenseCategory(expense));
     setField("amount", number(expense.amount));
     setField("expense_date", String(expense.expense_date || "").slice(0, 10) || today());
     setField("vendor", expense.vendor || "");
@@ -32656,18 +32830,42 @@ function on(selector, eventName, handler) {
     primeExpenseDate();
   }
 
+  // After the payroll half of a split save worked and the per diem half
+  // failed: the form becomes a new Per Diem expense with the same employee,
+  // job, days and rates, so saving again adds only the per diem.
+  function leavePerDiemInForm(form) {
+    const recordField = form.querySelector('[name="record_id"]');
+    if (recordField) recordField.value = "";
+    const title = $("#expenseFormTitle");
+    if (title) title.textContent = "Add Expense";
+    const cancelBtn = $("#cancelExpenseEditBtn");
+    if (cancelBtn) cancelBtn.classList.add("hidden");
+    const hint = $("#expenseReceiptHint");
+    if (hint) hint.classList.add("hidden");
+    const fileField = form.querySelector('[name="receipt"]');
+    if (fileField) fileField.value = "";
+    const categoryField = payrollField(form, "category");
+    if (categoryField) categoryField.value = "per_diem";
+    const hoursField = payrollField(form, "payroll_hours");
+    if (hoursField) hoursField.value = "";
+    syncPayrollSection(form);
+  }
+
   async function handleExpenseSubmit(form) {
     if (!state?.supabase || !state?.session) {
       showToast("Sign in before saving expenses.", true);
       return;
     }
     const submitBtn = form.querySelector('[type="submit"]');
-    const category = String(form.querySelector('[name="category"]')?.value || "other").toLowerCase();
+    const category = normalizeExpenseCategoryValue(form.querySelector('[name="category"]')?.value) || "other";
     let amount = number(form.querySelector('[name="amount"]')?.value);
     let vendor = form.querySelector('[name="vendor"]')?.value?.trim() || null;
     let note = form.querySelector('[name="note"]')?.value?.trim() || null;
+    // What gets saved: one expense, or for Payroll with both hours and per
+    // diem days, two (the hours under Payroll, the days under Per Diem).
+    let entries = null;
 
-    if (category === "payroll") {
+    if (category === "payroll" || category === "per_diem") {
       const calc = readPayroll(form);
       // The Vendor box is hidden for payroll; the employee is who was paid.
       vendor = calc.employeeName || null;
@@ -32677,8 +32875,12 @@ function on(selector, eventName, handler) {
           showToast(problem, true);
           return;
         }
+        const typedNote = note;
+        const noteFor = (part) => [payrollBreakdown(calc, part), typedNote].filter(Boolean).join("\n");
+        entries = [];
+        if (calc.hours) entries.push({ category: "payroll", amount: calc.hoursPay, note: noteFor("hours") });
+        if (calc.days) entries.push({ category: "per_diem", amount: calc.perDiemPay, note: noteFor("days") });
         amount = calc.total;
-        note = [payrollBreakdown(calc), note].filter(Boolean).join("\n");
       }
     }
 
@@ -32686,6 +32888,7 @@ function on(selector, eventName, handler) {
       showToast("Enter a valid expense amount.", true);
       return;
     }
+    if (!entries) entries = [{ category, amount, note }];
     const expenseDate = form.querySelector('[name="expense_date"]')?.value || today();
     const file = form.querySelector('[name="receipt"]')?.files?.[0] || null;
     const editId = expenseEditId(form);
@@ -32707,57 +32910,72 @@ function on(selector, eventName, handler) {
       }
 
       const now = new Date().toISOString();
+      const base = { expense_date: expenseDate, vendor, last_synced_at: now };
+      const split = entries.length > 1;
+      let pending = entries;
+      let savedSomething = false;
 
+      try {
+        if (editing) {
+          // The edited expense takes the first part (the hours, when there are any).
+          const record = { ...base, ...pending[0] };
+          if (storagePath) {
+            record.storage_bucket = BUCKET;
+            record.storage_path = storagePath;
+            record.receipt_url = null;
+          }
+
+          const saved = await updateExpense(editing.id, record);
+          savedSomething = true;
+          pending = pending.slice(1);
+          // Best-effort cleanup of the replaced receipt file.
+          if (storagePath && editing.storage_path && editing.storage_path !== storagePath) {
+            try { await state.supabase.storage.from(editing.storage_bucket || BUCKET).remove([editing.storage_path]); } catch {}
+          }
+          const merged = { ...editing, ...record, ...(saved || {}) };
+          state.data.expenses = (state.data.expenses || []).map((row) =>
+            String(row.id) === String(editing.id) ? merged : row
+          );
+        }
+
+        while (pending.length) {
+          // A new receipt goes on the first expense saved.
+          const withReceipt = !savedSomething && storagePath;
+          const record = {
+            ...base,
+            ...pending[0],
+            storage_bucket: withReceipt ? BUCKET : null,
+            storage_path: withReceipt ? storagePath : null,
+            receipt_url: null
+          };
+          const saved = await insertExpense(record);
+          savedSomething = true;
+          pending = pending.slice(1);
+          const merged = { ...record, ...(saved || {}) };
+          state.data.expenses = [merged, ...(state.data.expenses || []).filter((row) => row.id !== merged.id)];
+        }
+      } catch (error) {
+        // The payroll part saved but the per diem didn't: leave only the per
+        // diem in the form (as a new Per Diem expense), so saving again
+        // doesn't save the payroll a second time.
+        if (savedSomething && pending.length) {
+          leavePerDiemInForm(form);
+          try { renderFinances(); } catch {}
+          showToast(`The payroll was saved, but the per diem was not: ${error?.message || error}. It is still in the form under Per Diem; save again to add it.`, true);
+          return;
+        }
+        throw error;
+      }
+
+      try { renderFinances(); } catch {}
       if (editing) {
-        const record = {
-          category,
-          amount,
-          expense_date: expenseDate,
-          vendor,
-          note,
-          last_synced_at: now
-        };
-        if (storagePath) {
-          record.storage_bucket = BUCKET;
-          record.storage_path = storagePath;
-          record.receipt_url = null;
-        }
-
-        const saved = await updateExpense(editing.id, record);
-        // Best-effort cleanup of the replaced receipt file.
-        if (storagePath && editing.storage_path && editing.storage_path !== storagePath) {
-          try { await state.supabase.storage.from(editing.storage_bucket || BUCKET).remove([editing.storage_path]); } catch {}
-        }
-        const merged = { ...editing, ...record, ...(saved || {}) };
-        state.data.expenses = (state.data.expenses || []).map((row) =>
-          String(row.id) === String(editing.id) ? merged : row
-        );
         exitExpenseEditMode();
-        try { renderFinances(); } catch {}
-        showToast("Expense updated.");
+        showToast(split ? "Expense updated. The per diem days were saved under Per Diem." : "Expense updated.");
       } else {
-        const record = {
-          category,
-          amount,
-          expense_date: expenseDate,
-          vendor,
-          note,
-          storage_bucket: storagePath ? BUCKET : null,
-          storage_path: storagePath,
-          receipt_url: null,
-          last_synced_at: now
-        };
-
-        const saved = await insertExpense(record);
-        const merged = { ...record, ...(saved || {}) };
-        state.data.expenses = [merged, ...(state.data.expenses || []).filter((row) => row.id !== merged.id)];
-        try { renderFinances(); } catch {}
-
         form.reset();
         const dateField = form.querySelector('[name="expense_date"]');
         if (dateField) dateField.value = today();
-
-        showToast("Expense saved.");
+        showToast(split ? "Saved: the hours under Payroll and the per diem under Per Diem." : "Expense saved.");
       }
       Promise.resolve()
         .then(() => loadAllData({ silent: true, only: "expenses" }))
@@ -32781,7 +32999,7 @@ function on(selector, eventName, handler) {
   async function deleteExpense(id) {
     const expense = findExpense(id);
     if (!expense) return;
-    if (!window.confirm(`Delete this ${expenseCategoryLabel(expense.category)} expense (${money(expense.amount)})?`)) return;
+    if (!window.confirm(`Delete this ${expenseCategoryLabel(financeExpenseCategory(expense))} expense (${money(expense.amount)})?`)) return;
 
     try {
       if (expense.storage_path) {
@@ -32804,6 +33022,296 @@ function on(selector, eventName, handler) {
       showToast(error.message || "Could not delete the expense.", true);
     }
   }
+
+  /* --- Moving per diem out of payroll (runs by itself) -----------------------
+     Payroll expenses saved before the Per Diem section existed can hold per
+     diem days. After each load of the data, any such expense is moved, once:
+     - hours and per diem days on one payroll expense: split. A new Per Diem
+       expense gets the days (days × the per diem rate in its note), and the
+       payroll expense keeps the rest of its amount, so the two add up to what
+       it was. The Per Diem expense is added first. The payroll expense is then
+       changed only if its note is still the same (another open tab may have
+       split it already); if not, the new Per Diem expense is deleted again.
+     - per diem only (a breakdown with days and no hours, or a note that says
+       per diem and nothing about hours or pay): its category becomes
+       "per_diem". The page lists these under Per Diem either way.
+     When the database refuses the "per_diem" category, a split still happens,
+     with the new expense saved as "payroll" (see CATEGORY_FALLBACKS), and
+     per-diem-only expenses keep their category. */
+  const PER_DIEM_PART_RE = / \+ ([\d.,]+ per diem days? @ \$[\d.,]+\/day)$/;
+  let movingPerDiem = null;
+
+  // How a payroll expense with hours and per diem days is split, or null.
+  function perDiemSplitPlan(row) {
+    if (normalizeExpenseCategoryValue(row?.category) !== "payroll") return null;
+    const note = String(row.note || "");
+    const newline = note.indexOf("\n");
+    const firstLine = (newline === -1 ? note : note.slice(0, newline)).trim();
+    const parsed = parsePayrollNote(note);
+    if (!parsed || !parsed.hours || !parsed.days || !parsed.perDiemRate) return null;
+    const match = PER_DIEM_PART_RE.exec(firstLine);
+    if (!match) return null;
+    const perDiemAmount = round2(parsed.days * parsed.perDiemRate);
+    const payrollAmount = round2(number(row.amount) - perDiemAmount);
+    if (!(perDiemAmount > 0) || payrollAmount < 0) return null;
+    const jobPrefix = parsed.jobToken ? `Job ${parsed.jobToken} · ` : "";
+    return {
+      payroll: { amount: payrollAmount, note: [firstLine.slice(0, match.index), parsed.rest].filter(Boolean).join("\n") },
+      perDiem: { amount: perDiemAmount, note: [`${jobPrefix}${match[1]}`, parsed.rest].filter(Boolean).join("\n") }
+    };
+  }
+
+  function replaceExpenseInState(id, row) {
+    state.data.expenses = (state.data.expenses || []).map((item) => (String(item.id) === String(id) ? row : item));
+  }
+
+  async function splitPerDiemExpense(row, plan) {
+    const record = {
+      category: "per_diem",
+      amount: plan.perDiem.amount,
+      expense_date: row.expense_date || null,
+      vendor: row.vendor || null,
+      note: plan.perDiem.note,
+      storage_bucket: null,
+      storage_path: null,
+      receipt_url: null,
+      last_synced_at: new Date().toISOString()
+    };
+    const added = await insertExpense(record);
+    if (!added?.id) throw new Error("The new Per Diem expense came back without an id.");
+
+    const { data, error } = await state.supabase
+      .from("expenses")
+      .update({ amount: plan.payroll.amount, note: plan.payroll.note })
+      .eq("id", row.id)
+      .eq("note", row.note)
+      .select();
+    if (error || !data?.length) {
+      // Changed meanwhile (or the change failed): take the new expense back out.
+      try { await state.supabase.from("expenses").delete().eq("id", added.id); } catch {}
+      if (error) throw error;
+      return false;
+    }
+    replaceExpenseInState(row.id, { ...row, ...data[0] });
+    state.data.expenses = [{ ...record, ...added }, ...(state.data.expenses || [])];
+    return true;
+  }
+
+  // Stores `key` as a row's category if the category is still what this page
+  // saw. False when it changed meanwhile, or when the database refuses `key`
+  // (remembered; the page lists the row in the right section either way).
+  async function setStoredCategory(row, key) {
+    try {
+      let query = state.supabase.from("expenses").update({ category: key }).eq("id", row.id);
+      query = row.category == null ? query.is("category", null) : query.eq("category", row.category);
+      const { data, error } = await query.select();
+      if (error) throw error;
+      if (!data?.length) return false;
+      replaceExpenseInState(row.id, { ...row, ...data[0] });
+      return true;
+    } catch (error) {
+      if (isCategoryRefusal(error)) {
+        refusedCategories.add(key);
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  function movePerDiemCategory(row) {
+    return setStoredCategory(row, "per_diem");
+  }
+
+  function movePerDiemOutOfPayroll() {
+    if (movingPerDiem || !state?.supabase || !state?.session) return movingPerDiem;
+    const rows = (state.data.expenses || []).slice();
+    const splits = rows.map((row) => ({ row, plan: perDiemSplitPlan(row) })).filter((item) => item.plan);
+    const moves = rows.filter((row) =>
+      normalizeExpenseCategoryValue(row.category) !== "per_diem" && financeExpenseCategory(row) === "per_diem"
+    );
+    if (!splits.length && (!moves.length || refusedCategories.has("per_diem"))) return null;
+
+    movingPerDiem = (async () => {
+      let split = 0;
+      let moved = 0;
+      for (const { row, plan } of splits) {
+        try {
+          if (await splitPerDiemExpense(row, plan)) split += 1;
+        } catch (error) {
+          console.warn("Could not move the per diem out of payroll expense", row.id, error);
+        }
+      }
+      for (const row of moves) {
+        if (refusedCategories.has("per_diem")) break;
+        try {
+          if (await movePerDiemCategory(row)) moved += 1;
+        } catch (error) {
+          console.warn("Could not move expense", row.id, "to Per Diem", error);
+        }
+      }
+      if (split || moved) {
+        try { renderFinances(); } catch {}
+        const parts = [];
+        if (split) parts.push(`${split} payroll ${split === 1 ? "expense" : "expenses"} split into payroll and per diem`);
+        if (moved) parts.push(`${moved} per diem ${moved === 1 ? "expense" : "expenses"} moved`);
+        showToast(`Per diem now has its own section on the Finances page: ${parts.join(", ")}.`);
+      }
+    })().finally(() => { movingPerDiem = null; });
+    return movingPerDiem;
+  }
+
+  /* --- Moving fuel into Fuel (once per browser) -------------------------------
+     Fuel used to be entered under Material, Monthly or Other. After the first
+     data load with this code, those expenses move to Fuel when:
+     - the vendor is a gas station (Shell, Exxon, Chevron, Valero, Love's,
+       Pilot, Buc-ee's, Stripes, Murphy USA, ...), or
+     - the vendor or note says fuel, gasoline, diesel or unleaded, or
+     - under Monthly or Other only, it says gas. Under Material "gas" alone
+       isn't enough: material for a gas plant or gas line is not fuel. Gas
+       detectors, monitors, meters and the like never count.
+     Payroll and Per Diem never move. Only expenses entered before
+     FUEL_MOVE_BEFORE are looked at, and the move runs once per browser
+     (remembered in localStorage once a run finishes with no errors), so an
+     expense moved back out of Fuel by hand stays where it was put.
+     When the database refuses "fuel", the expense becomes "other" with a first
+     note line "Fuel" (see CATEGORY_FALLBACKS), which the page lists as Fuel. */
+  const FUEL_MOVE_KEY = "pimp_fuel_move_done_v1";
+  const FUEL_MOVE_BEFORE = "2026-12-01";
+  const FUEL_WORD_RE = /\b(?:fuel(?:ing|ed)?|gasoline|diesel|unleaded)\b/i;
+  const GAS_RE = /\bgas\b(?![\s-]*(?:plants?|lines?|pip(?:e|es|ing)|wells?|fields?|compressors?|processing|detectors?|monitors?|meters?|badges?|cylinders?|bottles?|regulators?|masks?|leaks?))/i;
+  const NATURAL_GAS_RE = /\bnatural[\s-]+gas\b/i;
+  const FUEL_STATION_RE = /\b(?:shell|exxon(?:mobil)?|mobil|chevron|valero|texaco|phillips\s*66|conoco|sunoco|citgo|speedway|love[’']?s|pilot|flying\s*j|buc-?ee[’']?s|quik\s*trip|murphy\s*usa|circle\s*k|stripes|7-?eleven|race\s*trac|allsup[’']?s|toot[’']?n[’']?\s*totum|maverik|sinclair|fina|wawa|sheetz|casey[’']?s)\b/i;
+  let movingFuel = null;
+
+  function looksLikeFuel(row) {
+    const section = financeExpenseCategory(row);
+    if (!["material", "monthly", "other"].includes(section)) return false;
+    const vendor = String(row.vendor || "");
+    const text = `${vendor} ${row.note || ""}`;
+    if (FUEL_STATION_RE.test(vendor) || FUEL_WORD_RE.test(text)) return true;
+    return section !== "material" && GAS_RE.test(text) && !NATURAL_GAS_RE.test(text);
+  }
+
+  function fuelMoveDone() {
+    try { return localStorage.getItem(FUEL_MOVE_KEY) === "1"; } catch { return false; }
+  }
+
+  // Changes the category only if it is still what this page saw.
+  async function moveToFuel(row) {
+    const change = async (changes) => {
+      let query = state.supabase.from("expenses").update(changes).eq("id", row.id);
+      query = row.category == null ? query.is("category", null) : query.eq("category", row.category);
+      const { data, error } = await query.select();
+      if (error) throw error;
+      if (!data?.length) return false;
+      replaceExpenseInState(row.id, { ...row, ...data[0] });
+      return true;
+    };
+    if (!refusedCategories.has("fuel")) {
+      try {
+        return await change({ category: "fuel" });
+      } catch (error) {
+        if (!isCategoryRefusal(error)) throw error;
+        refusedCategories.add("fuel");
+      }
+    }
+    const fallback = fallbackRecord({ category: "fuel", note: row.note || null });
+    return change({ category: fallback.category, note: fallback.note });
+  }
+
+  function moveFuelExpenses() {
+    if (movingFuel || !state?.supabase || !state?.session || fuelMoveDone()) return movingFuel;
+    const rows = (state.data.expenses || []).slice();
+    if (!rows.length) return null; // nothing loaded yet: look again after the next load
+    const candidates = rows.filter((row) =>
+      String(row.created_at || "").slice(0, 10) < FUEL_MOVE_BEFORE && looksLikeFuel(row)
+    );
+
+    movingFuel = (async () => {
+      let moved = 0;
+      let failed = false;
+      for (const row of candidates) {
+        try {
+          if (await moveToFuel(row)) moved += 1;
+        } catch (error) {
+          failed = true;
+          console.warn("Could not move expense", row.id, "to Fuel", error);
+        }
+      }
+      if (!failed) {
+        try { localStorage.setItem(FUEL_MOVE_KEY, "1"); } catch {}
+      }
+      if (moved) {
+        try { renderFinances(); } catch {}
+        showToast(`Fuel now has its own section on the Finances page: ${moved} fuel ${moved === 1 ? "expense" : "expenses"} moved.`);
+      }
+    })().finally(() => { movingFuel = null; });
+    return movingFuel;
+  }
+
+  /* --- Moving Safety Equipment out of Material ---------------------------------
+     Until 2026-11-30 "Safety Equipment" was a Material vendor. Material
+     expenses with that vendor (any case) are listed under Safety Equipment
+     (financeExpenseCategory), and after a data load their stored category
+     becomes "safety". An exact match, so it runs after every load, like the
+     per diem move. A database that refuses "safety" leaves them as Material;
+     the page lists them under Safety Equipment anyway. */
+  let movingSafety = null;
+
+  function moveSafetyExpenses() {
+    if (movingSafety || !state?.supabase || !state?.session || refusedCategories.has("safety")) return movingSafety;
+    const rows = (state.data.expenses || []).filter((row) =>
+      normalizeExpenseCategoryValue(row.category) !== "safety" && financeExpenseCategory(row) === "safety"
+    );
+    if (!rows.length) return null;
+
+    movingSafety = (async () => {
+      let moved = 0;
+      for (const row of rows) {
+        if (refusedCategories.has("safety")) break;
+        try {
+          if (await setStoredCategory(row, "safety")) moved += 1;
+        } catch (error) {
+          console.warn("Could not move expense", row.id, "to Safety Equipment", error);
+        }
+      }
+      if (moved) {
+        try { renderFinances(); } catch {}
+        showToast(`Safety Equipment now has its own section on the Finances page: ${moved} ${moved === 1 ? "expense" : "expenses"} moved from Material.`);
+      }
+    })().finally(() => { movingSafety = null; });
+    return movingSafety;
+  }
+
+  // One after another (per diem, fuel, safety), so no two change the same rows at once.
+  function runExpenseMoves() {
+    let perDiem = null;
+    try { perDiem = movePerDiemOutOfPayroll(); } catch (error) { console.warn("Per diem move failed:", error); }
+    Promise.resolve(perDiem)
+      .catch(() => {})
+      .then(() => moveFuelExpenses())
+      .catch((error) => console.warn("Fuel move failed:", error))
+      .then(() => moveSafetyExpenses())
+      .catch((error) => console.warn("Safety Equipment move failed:", error));
+  }
+
+  // After every data load (the first one after signing in included).
+  const loadAllDataBeforePerDiem = window.loadAllData;
+  if (typeof loadAllDataBeforePerDiem === "function" && !loadAllDataBeforePerDiem.__pimpMovesPerDiem) {
+    const loadAllDataThenMovePerDiem = async function loadAllDataThenMovePerDiem(...args) {
+      const result = await loadAllDataBeforePerDiem.apply(this, args);
+      runExpenseMoves();
+      return result;
+    };
+    loadAllDataThenMovePerDiem.__pimpMovesPerDiem = true;
+    loadAllDataThenMovePerDiem.__pimpCoalescedLoadAllData = Boolean(loadAllDataBeforePerDiem.__pimpCoalescedLoadAllData);
+    window.loadAllData = loadAllDataThenMovePerDiem;
+    try { globalThis.loadAllData = loadAllDataThenMovePerDiem; } catch {}
+    try { eval("loadAllData = window.loadAllData"); } catch {}
+  }
+  window.PIMP_movePerDiemOutOfPayroll = movePerDiemOutOfPayroll;
+  window.PIMP_moveFuelExpenses = moveFuelExpenses;
+  window.PIMP_moveSafetyExpenses = moveSafetyExpenses;
 
   async function openReceipt(id, download) {
     const expense = findExpense(id);
@@ -32855,7 +33363,10 @@ function on(selector, eventName, handler) {
         ["Outstanding (open)", financeOutstandingIncome(bounds)],
         ["Expenses", financeExpensesTotal(bounds)],
         ["  Material", byCategory.material],
+        ["  Safety Equipment", byCategory.safety],
         ["  Payroll", byCategory.payroll],
+        ["  Per Diem", byCategory.per_diem],
+        ["  Fuel", byCategory.fuel],
         ["  Monthly / Recurring", byCategory.monthly],
         ["  Other", byCategory.other],
         ["True Profit", financeTrueProfit(mode, bounds)],
@@ -32870,7 +33381,7 @@ function on(selector, eventName, handler) {
         .forEach((row) => {
           rows.push([
             String(row.expense_date || "").slice(0, 10),
-            expenseCategoryLabel(row.category),
+            expenseCategoryLabel(financeExpenseCategory(row)),
             number(row.amount),
             row.vendor || "",
             row.note || "",
@@ -32991,12 +33502,27 @@ function on(selector, eventName, handler) {
     if (!form) return;
     if (field.name === "category") {
       syncPayrollSection(form);
+      // Payroll starts with the employee.
+      const employeeSelect = payrollField(form, "payroll_employee_id");
+      if (isPayrollForm(form) && employeeSelect && !employeeSelect.value) {
+        try { employeeSelect.focus({ preventScroll: true }); } catch {}
+      }
     } else if (field.name === "payroll_employee_id") {
       // A newly picked employee's rates come from the Employees page.
       clearSavedRates(form);
       updatePayrollCalc(form);
-    } else if (field.name === "payroll_job_id") {
-      updatePayrollCalc(form);
+    } else if (field.name === "vendor_choice") {
+      // A pick from the list is the vendor; "Other" opens the box to type one.
+      const input = payrollField(form, "vendor");
+      if (!input) return;
+      if (field.value === OTHER_VENDOR) {
+        if ((vendorList(form) || []).includes(input.value.trim())) input.value = "";
+        syncVendorField(form);
+        try { input.focus({ preventScroll: true }); } catch {}
+      } else {
+        input.value = field.value;
+        syncVendorField(form);
+      }
     }
   });
 
