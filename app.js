@@ -16855,12 +16855,13 @@ This removes it from the job documents list.`)) return;
   }
 
   /* --- Weeks ----------------------------------------------------------------
-     Weeks run Tuesday–Monday (Darren, 2026-11-30: Monday ends the week); they
-     ran Monday–Sunday before. A file uploaded on this page carries its week
-     in its external_id ("timesheet-week:<week start>:..."); any other
-     timesheet file (e.g. one uploaded from Job Details) is filed under the
-     week it was uploaded, since that is the only date it has. */
-  const WEEK_STARTS_ON = 2; // 0 = Sunday, 1 = Monday, 2 = Tuesday
+     Weeks run Sunday–Saturday (Darren, 2026-11-30: "the most recent filled
+     week is Nov 22 – Nov 28"). Before that day they ran Monday–Sunday, and
+     briefly Tuesday–Monday. A file uploaded on this page carries its week in
+     its external_id ("timesheet-week:<week start>:..."); any other timesheet
+     file (e.g. one uploaded from Job Details) is filed by the date it was
+     uploaded. See uploadWeekStart for the one-week-earlier rule. */
+  const WEEK_STARTS_ON = 0; // 0 = Sunday, 1 = Monday, 2 = Tuesday
   const WEEK_UPLOAD_TAG = "timesheet-week:";
 
   function localDay(value) {
@@ -16899,20 +16900,43 @@ This removes it from the job documents list.`)) return;
       || /timesheet|time sheet|timecard|time card/i.test(`${doc?.document_type || ""} ${doc?.file_name || ""} ${doc?.original_file_name || ""}`);
   }
 
+  /* Which week a timesheet file is shown in.
+     - Uploads from this page made since 2026-12-07 are tagged
+       "timesheet-week:<week start>:set:<path>" and shown in that week.
+     - Everything filed before then is shown ONE WEEK EARLIER than its tag
+       (Darren, 2026-12-07: "shift all the timesheets down a week, the most
+       recent should be Nov 22 – Nov 28"). The week picker started on the
+       current week, but sheets are uploaded after the week they cover. Old
+       tags are a Sunday, the Monday of a Mon–Sun week or the Tuesday of a
+       Tue–Mon week; each falls in a Sunday–Saturday week, one before which
+       is the right one. The database keeps the old tag; only the display
+       moves, so nothing can be moved twice.
+     - A file with no tag (e.g. from Job Details) is shown the week before the
+       one it was uploaded in, for the same reason.
+     Old daily sheets keep their own work date. */
+  const WEEK_SET_MARK = ":set:";
+
+  function weekBefore(weekStart) {
+    const date = localDay(weekStart);
+    if (!date) return "";
+    date.setDate(date.getDate() - 7);
+    return isoDay(date);
+  }
+
+  // The external_id prefix for a new upload to the week starting `weekStart`.
+  function uploadTagFor(weekStart) {
+    return `${WEEK_UPLOAD_TAG}${weekStart}${WEEK_SET_MARK}`;
+  }
+
   function uploadWeekStart(doc) {
     const externalId = String(doc?.external_id || "");
     if (externalId.startsWith(WEEK_UPLOAD_TAG)) {
-      const tagDay = localDay(externalId.slice(WEEK_UPLOAD_TAG.length, WEEK_UPLOAD_TAG.length + 10));
-      if (tagDay) {
-        // Uploads from before 2026-11-30 are tagged with the Monday of a
-        // Monday–Sunday week. That week shares six days (Tue–Sun) with the
-        // Tuesday–Monday week starting the next day, so they go there. New
-        // tags are always a Tuesday, so a Monday tag can only be an old one.
-        if (tagDay.getDay() === 1) tagDay.setDate(tagDay.getDate() + 1);
-        return weekStartOf(isoDay(tagDay));
+      const tagged = weekStartOf(externalId.slice(WEEK_UPLOAD_TAG.length, WEEK_UPLOAD_TAG.length + 10));
+      if (tagged) {
+        return externalId.startsWith(WEEK_SET_MARK, WEEK_UPLOAD_TAG.length + 10) ? tagged : weekBefore(tagged);
       }
     }
-    return weekStartOf(doc?.created_at || doc?.uploaded_at || doc?.last_synced_at);
+    return weekBefore(weekStartOf(doc?.created_at || doc?.uploaded_at || doc?.last_synced_at));
   }
 
   // Opens a week folder, so a just-uploaded file is in view.
@@ -16921,7 +16945,7 @@ This removes it from the job documents list.`)) return;
     expandedFolders.add(`week:${weekStart}`);
   }
 
-  window.PIMP_timesheetWeeks = { WEEK_UPLOAD_TAG, weekStartOf, weekLabel, openWeekFolders };
+  window.PIMP_timesheetWeeks = { WEEK_UPLOAD_TAG, weekStartOf, weekLabel, openWeekFolders, uploadTagFor, uploadWeekStart };
 
   function uploadName(doc) {
     return doc?.file_name || doc?.original_file_name || "Uploaded timesheet";
@@ -26833,32 +26857,20 @@ ${docs.length ? `
     return toNumber(job?.total_job_days || job?.total_days || job?.job_days);
   }
 
-  function uniqueDailyTimesheets(jobId) {
-    try { if (typeof window.__pimpUniqueDailyTimesheetsForJob === "function") return window.__pimpUniqueDailyTimesheetsForJob(jobId); } catch {}
-    const seen = new Set();
-    (state?.data?.timesheets || []).forEach((entry) => {
-      if (String(entry.job_id || "") !== String(jobId || "")) return;
-      const summary = parseJsonSafe(entry.summary);
-      const key = summary.timesheetGroupId || summary.timesheet_group_id || summary.sheetId || summary.sheet_id || entry.timesheet_group_id || entry.group_id || entry.sheet_id || entry.work_date || entry.id;
-      if (key) seen.add(String(key));
-    });
-    return seen.size;
-  }
-
   function uploadedDocsForJob(jobId) {
     return (state?.data?.documents || []).filter((doc) => String(doc.job_id || "") === String(jobId || ""));
   }
 
+  // Closed Jobs: the chips under each job name. No Timesheets chip since
+  // 2026-12-07 (Darren): timesheets are filed by week, not by job.
   function documentIndicators(job) {
     const docs = uploadedDocsForJob(job.id);
     const trackerMade = Boolean(latestCostTrackerForJob(job.id)) || docs.some((doc) => /cost|tracker|spreadsheet|excel/i.test(`${doc.document_type || ""} ${doc.file_name || doc.original_file_name || ""}`));
     const invoiceMade = Boolean(latestInvoiceForJob(job.id)) || docs.some((doc) => /invoice/i.test(`${doc.document_type || ""} ${doc.file_name || doc.original_file_name || ""}`));
-    const timesheetsMade = uniqueDailyTimesheets(job.id) > 0 || docs.some((doc) => /timesheet|time sheet/i.test(`${doc.document_type || ""} ${doc.file_name || doc.original_file_name || ""}`));
     return `
       <div class="job-summary-chips professional-job-chips dashboard-job-chips dashboard-document-indicators" aria-label="Saved job documents">
         <span class="job-doc-chip dashboard-doc-indicator ${trackerMade ? "made" : "missing"}">Cost Tracker</span>
         <span class="job-doc-chip dashboard-doc-indicator ${invoiceMade ? "made" : "missing"}">Invoice</span>
-        <span class="job-doc-chip dashboard-doc-indicator ${timesheetsMade ? "made" : "missing"}">Timesheets</span>
       </div>
     `;
   }
@@ -26901,8 +26913,7 @@ ${docs.length ? `
       invoiceStatusLabel(invoice?.status),
       invoice?.invoice_number,
       tracker ? "cost tracker made" : "cost tracker missing",
-      invoice ? "invoice made" : "invoice missing",
-      uniqueDailyTimesheets(job.id) ? "timesheets made" : "timesheets missing"
+      invoice ? "invoice made" : "invoice missing"
     ];
     if (!invoice) terms.push("unsent", "no invoice");
     return terms.join(" ").toLowerCase().includes(term);
@@ -31643,49 +31654,17 @@ function on(selector, eventName, handler) {
     return num(job?.total_job_days || job?.total_days || job?.job_days);
   }
 
-  // Indexed job_id -> distinct daily-sheet count, matching the shared
-  // __pimpUniqueDailyTimesheetsForJob key logic (one sheet per job/date, split
-  // further by ticket) but built once per data change instead of scanning every
-  // timesheet for each rendered row.
-  let _tsCountByJob = null, _tsSrc = null, _tsLen = -1;
-  function timesheetCountByJob() {
-    const rows = state?.data?.timesheets || [];
-    if (_tsSrc !== rows || _tsLen !== rows.length) {
-      const perJob = new Map();
-      for (const entry of rows) {
-        const jobId = String(entry?.job_id || "");
-        if (!jobId) continue;
-        const date = entry.work_date || entry.date || entry.timesheet_date || "no-date";
-        const ticket = entry.ticket_number || entry.ticket_no || entry.ticket || "";
-        const key = ticket ? `${date}::${ticket}` : `${date}`;
-        let set = perJob.get(jobId);
-        if (!set) { set = new Set(); perJob.set(jobId, set); }
-        set.add(key);
-      }
-      const counts = new Map();
-      perJob.forEach((set, jobId) => counts.set(jobId, set.size));
-      _tsCountByJob = counts;
-      _tsSrc = rows;
-      _tsLen = rows.length;
-    }
-    return _tsCountByJob;
-  }
-
-  function uniqueDailyTimesheets(jobId) {
-    return timesheetCountByJob().get(String(jobId || "")) || 0;
-  }
-
+  // Open Jobs: the chips under each job name. No Timesheets chip since
+  // 2026-12-07 (Darren): timesheets are filed by week, not by job.
   function documentChips(job) {
     const jobId = String(job?.id || "");
     const documents = documentsForJob(jobId);
     const trackerMade = Boolean(latestCostTrackerForJob(jobId)) || documents.some((doc) => /cost|tracker|spreadsheet|excel/i.test(`${doc.document_type || ""} ${doc.file_name || doc.original_file_name || ""}`));
     const invoiceMade = Boolean(latestInvoiceForJob(jobId)) || documents.some((doc) => /invoice/i.test(`${doc.document_type || ""} ${doc.file_name || doc.original_file_name || ""}`));
-    const timesheetsMade = uniqueDailyTimesheets(jobId) > 0 || documents.some((doc) => /timesheet|time sheet/i.test(`${doc.document_type || ""} ${doc.file_name || doc.original_file_name || ""}`));
     return `
       <div class="job-summary-chips professional-job-chips dashboard-job-chips dashboard-document-indicators" aria-label="Saved job documents">
         <span class="job-doc-chip dashboard-doc-indicator ${trackerMade ? "made" : "missing"}">Cost Tracker</span>
         <span class="job-doc-chip dashboard-doc-indicator ${invoiceMade ? "made" : "missing"}">Invoice</span>
-        <span class="job-doc-chip dashboard-doc-indicator ${timesheetsMade ? "made" : "missing"}">Timesheets</span>
       </div>
     `;
   }
@@ -31814,7 +31793,7 @@ function on(selector, eventName, handler) {
         if (!term) return true;
         const invoice = latestInvoiceForJob(job.id);
         const tracker = latestCostTrackerForJob(job.id);
-        return [job.job_number, job.job_name, job.company_name, job.location, invoiceStatusLabel(invoice?.status), invoice?.invoice_number, displayDate(submittedDateOf(invoice)), displayDate(window.PIMP_invoiceStatus?.dueInfo(invoice, job).due), tracker ? "cost tracker" : "", uniqueDailyTimesheets(job.id) ? "timesheets" : ""].join(" ").toLowerCase().includes(term);
+        return [job.job_number, job.job_name, job.company_name, job.location, invoiceStatusLabel(invoice?.status), invoice?.invoice_number, displayDate(submittedDateOf(invoice)), displayDate(window.PIMP_invoiceStatus?.dueInfo(invoice, job).due), tracker ? "cost tracker" : ""].join(" ").toLowerCase().includes(term);
       };
 
       // Single pass: compute each job's invoice-status section once (it used to
@@ -35433,7 +35412,7 @@ function on(selector, eventName, handler) {
 
    Each file goes to the "job-documents" storage bucket like every other
    upload, with a documents row whose external_id is
-   "timesheet-week:<week start (a Tuesday)>:<storage path>". That tag is what files it under
+   "timesheet-week:<week start (a Sunday)>:set:<storage path>". That tag is what files it under
    its week in Saved Timesheets (installTimesheetJobFoldersAndEditingPatch).
    ========================================================================== */
 (function timesheetWeeklyUploads() {
@@ -35472,20 +35451,27 @@ function on(selector, eventName, handler) {
     return isoDay(date);
   }
 
+  // Timesheets are uploaded after the week they cover, so the form starts on
+  // LAST week (2026-12-07: while it started on this week, every upload landed
+  // a week late and had to be shifted back).
+  function lastWeekDay() { return shiftDays(todayIso(), -7); }
+
   function updateWeekHint() {
     const hint = qs("#timesheetUploadWeekHint");
     const helpers = weeks();
     if (!hint || !helpers) return;
     const weekStart = helpers.weekStartOf(weekInput()?.value);
+    const which = weekStart === helpers.weekStartOf(lastWeekDay()) ? " (last week)"
+      : weekStart === helpers.weekStartOf(todayIso()) ? " (this week)" : "";
     const text = weekStart
-      ? `Files go in the week of ${helpers.weekLabel(weekStart)}${weekStart === helpers.weekStartOf(todayIso()) ? " (this week)" : ""}.`
+      ? `Files go in the week of ${helpers.weekLabel(weekStart)}${which}.`
       : "Pick any day in the week.";
     if (hint.textContent !== text) hint.textContent = text;
   }
 
   function primeWeek() {
     const input = weekInput();
-    if (input && !input.value) input.value = todayIso();
+    if (input && !input.value) input.value = lastWeekDay();
     updateWeekHint();
   }
 
@@ -35578,7 +35564,8 @@ function on(selector, eventName, handler) {
       original_file_name: file.name,
       file_status: "uploaded",
       external_source: "timesheet-week-upload",
-      external_id: `${weeks().WEEK_UPLOAD_TAG}${weekStart}:${path}`,
+      // "…:set:" marks it as shown in the week it was put in (see uploadWeekStart).
+      external_id: `${weeks().uploadTagFor(weekStart)}${path}`,
       last_synced_at: new Date().toISOString(),
       mime_type: file.type || "application/octet-stream",
       file_size: file.size || 0
