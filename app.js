@@ -23180,6 +23180,16 @@ ${docs.length ? `
     return total - (Number.isFinite(payments) ? payments : 0);
   }
 
+  // The Invoice # column shows just the number (Darren, 2026-12-08). Invoice
+  // numbers are saved as "Invoice 0015-26" (invoiceNumberFromJobNumber), so
+  // a leading "Invoice" (with any "#", "No." or ":" after it) is dropped here
+  // only; the saved number and the invoice document keep it.
+  function invoiceNumberOnly(value) {
+    const raw = String(value || "").trim();
+    const number = raw.replace(/^invoice\b\s*(?:#|no\.?|number)?\s*[:\-]?\s*/i, "").trim();
+    return number || raw;
+  }
+
   window.renderInvoices = function renderInvoicesWithInlineStatusFinal() {
     const table = document.getElementById("invoicesTable");
     const count = document.getElementById("invoicesCount");
@@ -23197,7 +23207,7 @@ ${docs.length ? `
 
       return `
         <tr>
-          <td data-label="Invoice #"><strong>${safeTextFinal(invoice.invoice_number || "-")}</strong></td>
+          <td data-label="Invoice #"><strong>${safeTextFinal(invoiceNumberOnly(invoice.invoice_number) || "-")}</strong></td>
           <td data-label="Job">${safeTextFinal(job?.job_number || invoice.po_number || "-")}<br><span class="muted">${safeTextFinal(job?.job_name || invoice.project || "")}</span></td>
           <td data-label="Status">
             <select class="invoice-status-table-select status ${safeTextFinal(status)}"
