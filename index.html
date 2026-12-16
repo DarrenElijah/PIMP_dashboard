@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
   <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
 
-  <link rel="stylesheet" href="styles.css?v=20261130-view-totals-tue-weeks" />
+  <link rel="stylesheet" href="styles.css?v=20261216-tools-office" />
 
   <!--
     Performance: Supabase is the only library needed for the app to start, so it
@@ -442,7 +442,7 @@
                 </select>
               </label>
               <label>Bill To Company <span class="field-hint">fills Bill To and Terms from the Companies page</span>
-                <select id="invoiceBillToCompany" class="cost-tracker-select">
+                <select id="invoiceBillToCompany">
                   <option value="">Select a company...</option>
                 </select>
               </label>
@@ -467,10 +467,10 @@
                 <div class="invoice-template-logo"><img src="NEW_logo.png" alt="PIMP" width="96" height="96" decoding="async" onerror="this.style.display='none';this.nextElementSibling.style.display='block';" /><span>PIMP</span></div>
                 <div class="invoice-template-company">
                   <textarea name="company_block" rows="5">Pro Insulation MP
-P O Box 502
-Burleson, TX 76097
+3901 Creekside Ct
+Burleson, TX 76028
 Phone: 903-327-2243
-EIN # __________</textarea>
+EIN # 83-3949910</textarea>
                 </div>
 
                 <div class="invoice-template-title">Invoice</div>
@@ -522,9 +522,9 @@ City, State ZIP"></textarea>
                 <div class="invoice-template-wire-title">Wiring Instructions</div>
                 <div class="invoice-template-wire">
                   <textarea name="wiring_block" rows="4">Bank of America
-ABA # __________
+ABA # 11100025
 Pro Insulation MP
-Account # __________</textarea>
+Account # 488139186721</textarea>
                 </div>
 
                 <div class="invoice-template-totals invoice-template-totals-editable">
@@ -913,10 +913,12 @@ Account # __________</textarea>
                 <ul class="finance-donut-legend">
                   <li><span><i class="finance-legend-dot seg-material" aria-hidden="true"></i>Material</span><strong id="financeExpMaterial">$0.00</strong><em id="financeExpMaterialPct">0%</em></li>
                   <li><span><i class="finance-legend-dot seg-safety" aria-hidden="true"></i>Safety Equipment</span><strong id="financeExpSafety">$0.00</strong><em id="financeExpSafetyPct">0%</em></li>
+                  <li><span><i class="finance-legend-dot seg-tools" aria-hidden="true"></i>Tools</span><strong id="financeExpTools">$0.00</strong><em id="financeExpToolsPct">0%</em></li>
                   <li><span><i class="finance-legend-dot seg-payroll" aria-hidden="true"></i>Payroll</span><strong id="financeExpPayroll">$0.00</strong><em id="financeExpPayrollPct">0%</em></li>
                   <li><span><i class="finance-legend-dot seg-per_diem" aria-hidden="true"></i>Per Diem</span><strong id="financeExpPerDiem">$0.00</strong><em id="financeExpPerDiemPct">0%</em></li>
                   <li><span><i class="finance-legend-dot seg-fuel" aria-hidden="true"></i>Fuel</span><strong id="financeExpFuel">$0.00</strong><em id="financeExpFuelPct">0%</em></li>
                   <li><span><i class="finance-legend-dot seg-monthly" aria-hidden="true"></i>Monthly / Recurring</span><strong id="financeExpMonthly">$0.00</strong><em id="financeExpMonthlyPct">0%</em></li>
+                  <li><span><i class="finance-legend-dot seg-office" aria-hidden="true"></i>Office/Admin</span><strong id="financeExpOffice">$0.00</strong><em id="financeExpOfficePct">0%</em></li>
                   <li><span><i class="finance-legend-dot seg-other" aria-hidden="true"></i>Other</span><strong id="financeExpOther">$0.00</strong><em id="financeExpOtherPct">0%</em></li>
                 </ul>
               </div>
@@ -943,9 +945,11 @@ Account # __________</textarea>
                 <select name="category" required>
                   <option value="material">Material</option>
                   <option value="safety">Safety Equipment</option>
+                  <option value="tools">Tools</option>
                   <option value="payroll">Payroll</option>
                   <option value="fuel">Fuel</option>
                   <option value="monthly">Monthly / Recurring</option>
+                  <option value="office">Office/Admin</option>
                   <option value="other">Other</option>
                   <!-- Not pickable: Per Diem is filled in from Payroll. It shows
                        only while a per diem expense is being edited. -->
@@ -1046,6 +1050,6 @@ Account # __________</textarea>
   </dialog>
 
 
-  <script defer src="app.js?v=20261208-invoice-number-column"></script>
+  <script defer src="app.js?v=20261216-tools-office"></script>
 </body>
 </html>

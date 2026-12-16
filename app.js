@@ -677,10 +677,12 @@ function renderStats() {
 const EXPENSE_CATEGORIES = [
   { value: "material", label: "Material" },
   { value: "safety", label: "Safety Equipment" },
+  { value: "tools", label: "Tools" },
   { value: "payroll", label: "Payroll" },
   { value: "per_diem", label: "Per Diem" },
   { value: "fuel", label: "Fuel" },
   { value: "monthly", label: "Monthly" },
+  { value: "office", label: "Office/Admin" },
   { value: "other", label: "Other" }
 ];
 // The sections, in the order the page lists them.
@@ -690,6 +692,8 @@ function normalizeExpenseCategoryValue(value) {
   const key = String(value || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
   if (key === "perdiem") return "per_diem";
   if (key === "safety_equipment") return "safety";
+  if (key === "tool") return "tools";
+  if (/^office(?:[_/]+admin)?$/.test(key)) return "office";
   return key;
 }
 
@@ -722,12 +726,17 @@ function financeLooksLikePerDiem(row) {
 // Safety Equipment (its own category since 2026-11-30, before that a Material
 // vendor) is a Material expense whose vendor or first note line is
 // "Safety Equipment" when it isn't stored as "safety".
+// Tools and Office/Admin (2026-12-16) fall back to "other" with a first note
+// line "Category: Tools" / "Category: Office/Admin" (not a bare "Tools", so an
+// existing Other expense noted just "Tools" stays under Other).
 function financeExpenseCategory(row) {
   const key = normalizeExpenseCategoryValue(row?.category || "other");
-  if (key === "per_diem" || key === "fuel" || key === "safety") return key;
+  if (key === "per_diem" || key === "fuel" || key === "safety" || key === "tools" || key === "office") return key;
   if ((key === "payroll" || key === "other") && financeLooksLikePerDiem(row)) return "per_diem";
   const firstLine = String(row?.note || "").split("\n")[0].trim();
   if (key === "other" && /^fuel$/i.test(firstLine)) return "fuel";
+  if (key === "other" && /^category:\s*tools$/i.test(firstLine)) return "tools";
+  if (key === "other" && /^category:\s*office\s*\/\s*admin$/i.test(firstLine)) return "office";
   if (key === "material" && (/^safety equipment$/i.test(String(row?.vendor || "").trim()) || /^safety equipment$/i.test(firstLine))) return "safety";
   return EXPENSE_CATEGORY_ORDER.includes(key) ? key : "other";
 }
@@ -993,10 +1002,12 @@ function financeDonutSVG(byCategory, total) {
   const order = [
     ["material", "Material"],
     ["safety", "Safety Equipment"],
+    ["tools", "Tools"],
     ["payroll", "Payroll"],
     ["per_diem", "Per Diem"],
     ["fuel", "Fuel"],
     ["monthly", "Monthly / Recurring"],
+    ["office", "Office/Admin"],
     ["other", "Other"]
   ];
   let offset = 0;
@@ -1056,18 +1067,22 @@ function renderFinances() {
   setText("#financeOutstanding", money(outstandingIncome));
   setText("#financeExpMaterial", money(byCategory.material));
   setText("#financeExpSafety", money(byCategory.safety));
+  setText("#financeExpTools", money(byCategory.tools));
   setText("#financeExpPayroll", money(byCategory.payroll));
   setText("#financeExpPerDiem", money(byCategory.per_diem));
   setText("#financeExpFuel", money(byCategory.fuel));
   setText("#financeExpMonthly", money(byCategory.monthly));
+  setText("#financeExpOffice", money(byCategory.office));
   setText("#financeExpOther", money(byCategory.other));
   const pctOf = (value) => (expenses > 0 ? `${((value / expenses) * 100).toFixed(1)}%` : "0%");
   setText("#financeExpMaterialPct", pctOf(byCategory.material));
   setText("#financeExpSafetyPct", pctOf(byCategory.safety));
+  setText("#financeExpToolsPct", pctOf(byCategory.tools));
   setText("#financeExpPayrollPct", pctOf(byCategory.payroll));
   setText("#financeExpPerDiemPct", pctOf(byCategory.per_diem));
   setText("#financeExpFuelPct", pctOf(byCategory.fuel));
   setText("#financeExpMonthlyPct", pctOf(byCategory.monthly));
+  setText("#financeExpOfficePct", pctOf(byCategory.office));
   setText("#financeExpOtherPct", pctOf(byCategory.other));
   setText("#financeTrendCaption", `${rangeLabel} · ${mode === "paid" ? "paid" : "billed"} income`);
   setText("#financeDonutCaption", rangeLabel);
@@ -1152,8 +1167,8 @@ function renderFinances() {
     return;
   }
 
-  // Group expenses by category (Material, Safety Equipment, Payroll, Per Diem,
-  // Fuel, Monthly, Other),
+  // Group expenses by category (Material, Safety Equipment, Tools, Payroll,
+  // Per Diem, Fuel, Monthly, Office/Admin, Other),
   // then sort each group by date newest-first. Each category is a collapsible
   // header row so the tab stays short: the header always shows the item count
   // and subtotal; the line items only appear once the user expands the category.
@@ -2909,7 +2924,10 @@ function showView(viewName) {
     employees: "Employees",
     assignments: "Job Assignments",
     documents: "Documents",
-    finances: "Finances"
+    finances: "Finances",
+    // Without this the header read "Dashboard" for a moment before the
+    // Companies module set "Companies" (2026-12-14).
+    companies: "Companies"
   };
 
   const title = $("#viewTitle");
@@ -4661,19 +4679,24 @@ function fillInvoiceFromCostTracker(tracker, options = {}) {
   recomputeInvoiceTotals();
 }
 
+// The current company and bank details (same as COMPANY_BLOCK / BANK_BLOCK in
+// installFinalInvoiceAssignedJobAutofillAndProjectDatesPatch, which replaces
+// these at runtime, and the textarea defaults in index.html). They held the
+// old P O Box / blank EIN and account until 2026-12-14, which flashed on a new
+// invoice before the current details replaced them.
 function defaultCompanyBlock() {
   return `Pro Insulation MP
-P O Box 502
-Burleson, TX 76097
+3901 Creekside Ct
+Burleson, TX 76028
 Phone: 903-327-2243
-EIN # __________`;
+EIN # 83-3949910`;
 }
 
 function defaultWiringBlock() {
   return `Bank of America
-ABA # __________
+ABA # 11100025
 Pro Insulation MP
-Account # __________`;
+Account # 488139186721`;
 }
 
 function buildInvoiceData(values, job, items, summary, invoiceNumber) {
@@ -6940,14 +6963,14 @@ function printDocumentCss() {
     try {
       if (typeof defaultCompanyBlock === "function") return defaultCompanyBlock();
     } catch {}
-    return "Pro Insulation MP\nP O Box 502\nBurleson, TX 76097\nPhone: 903-327-2243\nEIN # __________";
+    return "Pro Insulation MP\n3901 Creekside Ct\nBurleson, TX 76028\nPhone: 903-327-2243\nEIN # 83-3949910";
   }
 
   function directWiringBlock() {
     try {
       if (typeof defaultWiringBlock === "function") return defaultWiringBlock();
     } catch {}
-    return "Bank of America\nABA # __________\nPro Insulation MP\nAccount # __________";
+    return "Bank of America\nABA # 11100025\nPro Insulation MP\nAccount # 488139186721";
   }
 
   function makeInvoiceNumber(jobNumber = "") {
@@ -9792,7 +9815,7 @@ document.addEventListener("click", (event) => {
 /* ========================================================================
    FINAL JOB ACTION / QUOTED DROPDOWN / SPREADSHEET PREVIEW PATCH
    ------------------------------------------------------------------------
-   - Jobs table action says "Cost tracker".
+   - (Removed 2026-12-14: relabelling job actions to "Cost tracker".)
    - Cost tracker and invoice selectors show Quoted Cost instead of Total Cost.
    - Cost tracker previews use a spreadsheet-style BID/COST TRACKING SHEET
      layout that matches the Cost Tracker page.
@@ -9917,11 +9940,11 @@ document.addEventListener("click", (event) => {
     });
   }
 
-  function relabelJobActions() {
-    document.querySelectorAll("[data-open-cost-for-job]").forEach((button) => {
-      button.textContent = "Cost tracker";
-    });
-  }
+  /* relabelJobActions removed 2026-12-14: it renamed every
+     [data-open-cost-for-job] button to "Cost tracker" (an old job-row label)
+     whenever the selects were refreshed. The only such buttons now are Job
+     Details' "Create Cost Tracker" / "Create Editable Tracker", which it turned
+     into "Cost tracker" e.g. after "Create Invoice" on a job without one. */
 
   const previousHydrateSelectsFinal = typeof hydrateSelects === "function" ? hydrateSelects : null;
   if (previousHydrateSelectsFinal) {
@@ -9929,13 +9952,11 @@ document.addEventListener("click", (event) => {
       previousHydrateSelectsFinal.call(this);
       updateJobSelectOptionsWithQuotedCost();
       updateCostTrackerSelectOptionsWithQuotedCost();
-      relabelJobActions();
     };
     try { hydrateSelects = window.hydrateSelects; } catch {}
   }
 
-  /* optimized: removed dead superseded renderJobs wrapper (renderJobsWithCostTrackerActionLabelFinal) —
-     relabelJobActions still runs via the hydrateSelects wrapper; live renderer is renderClosedJobsFinal. */
+  /* optimized: removed dead superseded renderJobs wrapper (renderJobsWithCostTrackerActionLabelFinal). */
 
   function rowCells(values) {
     return values.map((value) => `<td>${value}</td>`).join("");
@@ -10219,11 +10240,6 @@ document.addEventListener("click", (event) => {
   try { previewAndDownloadCurrentCostTracker = window.previewAndDownloadCurrentCostTracker; } catch {}
 
   document.addEventListener("click", (event) => {
-    const costButton = event.target.closest?.("[data-open-cost-for-job]");
-    if (costButton) {
-      setTimeout(relabelJobActions, 0);
-    }
-
     const previewCost = event.target.closest?.("[data-preview-cost]");
     if (previewCost) {
       const tracker = (state?.data?.costTrackers || []).find((row) => row.id === previewCost.dataset.previewCost);
@@ -10249,13 +10265,11 @@ document.addEventListener("click", (event) => {
   document.addEventListener("DOMContentLoaded", () => {
     updateJobSelectOptionsWithQuotedCost();
     updateCostTrackerSelectOptionsWithQuotedCost();
-    relabelJobActions();
   });
 
   setTimeout(() => {
     updateJobSelectOptionsWithQuotedCost();
     updateCostTrackerSelectOptionsWithQuotedCost();
-    relabelJobActions();
   }, 0);
 })();
 
@@ -16107,10 +16121,10 @@ This removes it from the job documents list.`)) return;
     if (typeof addDays === "function" && typeof today === "function") writeValue(form, "due_date", addDays(today(), 30));
 
     if (typeof defaultCompanyBlock === "function") writeValue(form, "company_block", defaultCompanyBlock());
-    else writeValue(form, "company_block", "Pro Insulation MP\nP O Box 502\nBurleson, TX 76097\nPhone: 903-327-2243\nEIN # __________");
+    else writeValue(form, "company_block", "Pro Insulation MP\n3901 Creekside Ct\nBurleson, TX 76028\nPhone: 903-327-2243\nEIN # 83-3949910");
 
     if (typeof defaultWiringBlock === "function") writeValue(form, "wiring_block", defaultWiringBlock());
-    else writeValue(form, "wiring_block", "Bank of America\nABA # __________\nPro Insulation MP\nAccount # __________");
+    else writeValue(form, "wiring_block", "Bank of America\nABA # 11100025\nPro Insulation MP\nAccount # 488139186721");
 
     ["subtotal", "tax", "total", "balance_due"].forEach((name) => writeValue(form, name, "0"));
   }
@@ -19283,19 +19297,45 @@ ${docs.length ? `
   /* optimized: removed dead superseded renderJobs (renderJobsWithoutFilesColumnFinal) —
      the live closed-jobs renderer is renderClosedJobsFinal (standalone). */
 
+  // Writes only what differs (these are attribute-backed, so a repeat write
+  // still counts as a DOM change for the page's observers).
   function setInvoiceNumberManualPlaceholder(form = qs("#invoiceForm")) {
     const input = form?.querySelector?.('[name="invoice_number"]');
     if (!input) return;
-    input.placeholder = "Invoice #";
-    input.autocomplete = "off";
-    input.required = true;
+    if (input.placeholder !== "Invoice #") input.placeholder = "Invoice #";
+    if (input.autocomplete !== "off") input.autocomplete = "off";
+    if (!input.required) input.required = true;
   }
 
+  // The number a new invoice ends up with: "Invoice <job #>" for the form's
+  // job (installFinalInvoiceCreateWindowNumberTermsOverlapFix sets it a
+  // moment later), or blank when there is no job number.
+  function newInvoiceNumberForForm(form) {
+    const field = (name) => String(form?.querySelector?.(`[name="${name}"]`)?.value || "").trim();
+    const jobs = state?.data?.jobs || [];
+    let job = jobs.find((row) => String(row.id || "") === field("job_id")) || null;
+    if (!job) {
+      const tracker = (state?.data?.costTrackers || []).find((row) => String(row.id || "") === field("cost_tracker_id"));
+      if (tracker?.job_id) job = jobs.find((row) => String(row.id || "") === String(tracker.job_id)) || null;
+    }
+    const fromJob = typeof window.PIMP_invoiceNumberFromJobNumber === "function"
+      ? window.PIMP_invoiceNumberFromJobNumber(job?.job_number || "")
+      : "";
+    return fromJob || "";
+  }
+
+  // Was "blank the number" (invoice numbers used to be typed by hand). The
+  // job-number rule then put it back, so the box showed empty for up to a
+  // second (Darren, 2026-12-14). It now writes the value the box ends up
+  // with, so there is nothing to flash; a job without a number still gets a
+  // blank box, as before.
   function blankInvoiceNumberForNewInvoice() {
     const form = qs("#invoiceForm");
     setInvoiceNumberManualPlaceholder(form);
     const input = form?.querySelector?.('[name="invoice_number"]');
-    if (input) input.value = "";
+    if (!input) return;
+    const expected = newInvoiceNumberForForm(form);
+    if (input.value !== expected) input.value = expected;
   }
 
   function jobHasSavedInvoice(jobId) {
@@ -27415,6 +27455,11 @@ ${docs.length ? `
     const wrapped = function finalCostTrackerWindowWrapper() {
       const result = previous.apply(this, arguments);
       const maybeJob = arguments[0] && typeof arguments[0] === "object" ? arguments[0] : null;
+      // The Internal Comments starter text goes in now, in the same task: a
+      // load or reset blanks the box, and waiting for the timer below let the
+      // empty box paint first (2026-12-14). Only fills a blank box, as the
+      // timer does; the rest of the window fix-up still runs on the timers.
+      try { ensureInternalCommentsTemplate(); } catch {}
       window.setTimeout(() => after(maybeJob), 0);
       window.setTimeout(() => after(maybeJob), 100);
       return result;
@@ -32218,7 +32263,7 @@ function on(selector, eventName, handler) {
 
 /* ============================================================================
    FINANCES PAGE — expense receipts + true profit
-   Company-wide expenses (material / safety equipment / payroll / per diem / fuel / monthly / other). Each expense
+   Company-wide expenses (material / safety equipment / tools / payroll / per diem / fuel / monthly / office-admin / other). Each expense
    can carry a scanned receipt (reuses the "job-documents" storage bucket) and a
    dollar total. Income comes from invoices; the page shows True Profit and a
    billed/paid toggle. Self-contained per the layered-patch convention.
@@ -32739,25 +32784,29 @@ function on(selector, eventName, handler) {
     throw lastError || new Error("Could not save the expense.");
   }
 
-  /* The newer categories, "per_diem", "fuel" and "safety". A database whose
-     category column only takes the older names (a check constraint or an
-     enum) refuses them. They are then saved under an older category with a
-     note (or vendor) that still says what they are, and financeExpenseCategory
-     lists them in the right section:
+  /* The newer categories, "per_diem", "fuel", "safety", "tools" and "office".
+     A database whose category column only takes the older names (a check
+     constraint or an enum) refuses them. They are then saved under an older
+     category with a note (or vendor) that still says what they are, and
+     financeExpenseCategory lists them in the right section:
      - per diem as "payroll", its note a per diem breakdown or first line "Per diem";
      - fuel as "other", its note's first line "Fuel";
-     - safety equipment as "material", its vendor or first note line "Safety Equipment".
+     - safety equipment as "material", its vendor or first note line "Safety Equipment";
+     - tools / office as "other", first note line "Category: Tools" /
+       "Category: Office/Admin" (2026-12-16).
      A refusal is remembered for the rest of the visit, so later saves don't
      ask the database twice. */
   const CATEGORY_FALLBACKS = {
     per_diem: { category: "payroll", marker: "Per diem" },
     fuel: { category: "other", marker: "Fuel" },
-    safety: { category: "material", marker: "Safety Equipment" }
+    safety: { category: "material", marker: "Safety Equipment" },
+    tools: { category: "other", marker: "Category: Tools" },
+    office: { category: "other", marker: "Category: Office/Admin" }
   };
   const refusedCategories = new Set();
 
   function isCategoryRefusal(error) {
-    return /category|per_diem|fuel|safety|check constraint|enum/i.test(String(error?.message || error || ""));
+    return /category|per_diem|fuel|safety|tools|office|check constraint|enum/i.test(String(error?.message || error || ""));
   }
 
   function fallbackRecord(record) {
@@ -33394,10 +33443,12 @@ function on(selector, eventName, handler) {
         ["Expenses", financeExpensesTotal(bounds)],
         ["  Material", byCategory.material],
         ["  Safety Equipment", byCategory.safety],
+        ["  Tools", byCategory.tools],
         ["  Payroll", byCategory.payroll],
         ["  Per Diem", byCategory.per_diem],
         ["  Fuel", byCategory.fuel],
         ["  Monthly / Recurring", byCategory.monthly],
+        ["  Office/Admin", byCategory.office],
         ["  Other", byCategory.other],
         ["True Profit", financeTrueProfit(mode, bounds)],
         [],
@@ -35072,7 +35123,11 @@ function on(selector, eventName, handler) {
   // Starts a settle window: hold the three fields steady, then assert the
   // company's details as soon as the job is attached to the form. The retries
   // only cover the gap before whichever handler sets job_id has run.
-  function applySoon() {
+  // options.now: the form has just been filled for its job (called from the
+  // fill functions below), so assert right away, in the same task. Waiting
+  // for the first retry let the old Bill To (company + location) and a blank
+  // Terms paint first (Darren, 2026-12-14: "the old autofill state flashes").
+  function applySoon(options = {}) {
     const form = qs("#invoiceForm");
     if (!form) return;
 
@@ -35087,6 +35142,9 @@ function on(selector, eventName, handler) {
     });
 
     let resolved = false;
+    if (options.now) {
+      try { resolved = apply(); } catch { resolved = false; }
+    }
     [0, 60, 150, 300].forEach((delay) => setTimeout(() => {
       if (resolved || token !== actionToken) return;
       if (apply()) resolved = true;
@@ -35121,7 +35179,7 @@ function on(selector, eventName, handler) {
     if (!previous || previous.__billToFromCompanyWrapped) return;
     const wrapped = function billToFromCompanyWrapper() {
       const result = previous.apply(this, arguments);
-      applySoon();
+      applySoon({ now: true });
       return result;
     };
     wrapped.__billToFromCompanyWrapped = true;

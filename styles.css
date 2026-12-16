@@ -12628,6 +12628,8 @@ input[type="search"] {
 
 .fdc-material { stroke: var(--brand); }
 .fdc-safety { stroke: #dc2626; }
+.fdc-tools { stroke: #a16207; }
+.fdc-office { stroke: #0891b2; }
 .fdc-payroll { stroke: #009e73; }
 .fdc-per_diem { stroke: #a3488a; }
 .fdc-fuel { stroke: #1f2937; }
@@ -12723,13 +12725,17 @@ input[type="search"] {
    (#1f2937): every hue left is too close to one in use, and lightness keeps
    it apart from all of them (and from the mid grey of Other) for every kind
    of color blindness. Safety Equipment is safety red (#dc2626, 4.8:1 on
-   white), darker than the monthly orange. */
+   white), darker than the monthly orange. Tools is a dark gold (#a16207,
+   4.9:1), more olive and darker than the monthly orange; Office/Admin is cyan
+   (#0891b2, 3.7:1), between the payroll green and the material blue. */
 .seg-income { background: var(--brand); }
 .seg-expense { background: var(--warning); }
 .seg-paid { background: var(--success); }
 .seg-outstanding { background: var(--warning); }
 .seg-material { background: var(--brand); }
 .seg-safety { background: #dc2626; }
+.seg-tools { background: #a16207; }
+.seg-office { background: #0891b2; }
 .seg-payroll { background: #009e73; }
 .seg-per_diem { background: #a3488a; }
 .seg-fuel { background: #1f2937; }
@@ -12802,6 +12808,8 @@ input[type="search"] {
 
 .expense-badge.expense-material { background: var(--brand-soft); color: var(--brand-dark); border-color: #bfdbfe; }
 .expense-badge.expense-safety { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+.expense-badge.expense-tools { background: #f5f1e8; color: #6b4a0e; border-color: #d9c9a3; }
+.expense-badge.expense-office { background: #ecfeff; color: #155e75; border-color: #a5f3fc; }
 .expense-badge.expense-payroll { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
 .expense-badge.expense-per_diem { background: #fdf2f8; color: #86325f; border-color: #f5c6de; }
 .expense-badge.expense-fuel { background: #1f2937; color: #ffffff; border-color: #1f2937; }
