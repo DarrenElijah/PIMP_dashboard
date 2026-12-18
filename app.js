@@ -1688,14 +1688,21 @@ function showToast(message, isError = false) {
   // The Saved Timesheets list is a folder tree (weeks > jobs > sheets), not
   // table rows, so that search redraws just its own list, which keeps the
   // matching folders and opens them. It holds only buttons, so a redraw
-  // loses nothing.
+  // loses nothing. The Cost Trackers list is in folders too since 2026-12-18
+  // (Assigned / Unassigned), so its search redraws the same way.
+  const OWN_SEARCH_RENDERERS = {
+    timesheetsSearch: "renderTimesheets",
+    costTrackersSearch: "renderCostTrackers"
+  };
+
   function rendersOwnSearchResults(input) {
-    return input?.id === "timesheetsSearch" && typeof window.renderTimesheets === "function";
+    const renderer = OWN_SEARCH_RENDERERS[input?.id];
+    return Boolean(renderer) && typeof window[renderer] === "function";
   }
 
   function applyTableSearchOnly(input) {
     if (rendersOwnSearchResults(input)) {
-      window.renderTimesheets();
+      window[OWN_SEARCH_RENDERERS[input.id]]();
       return;
     }
 
@@ -3565,9 +3572,8 @@ function buildInlineJobAssignmentControl(tracker) {
   const options = jobAssignmentOptionsHtml(tracker.job_id, currentJob ? [currentJob] : []);
 
   const assignText = tracker.job_id ? "Update Job" : "Assign Job";
-  const createJobButton = !tracker.job_id
-    ? `<button class="link-btn assign-secondary" data-create-job-from-cost="${escapeAttr(tracker.id)}" type="button">Create Job</button>`
-    : "";
+  // "Create Job" for an unassigned tracker is a button in the row's Actions
+  // (Cost Trackers list renderer), not a link here.
 
   return `
     <div class="inline-assign-control">
@@ -3576,7 +3582,6 @@ function buildInlineJobAssignmentControl(tracker) {
       </select>
       <div class="inline-assign-actions">
         <button class="link-btn" data-quick-assign-cost="${escapeAttr(tracker.id)}" type="button">${assignText}</button>
-        ${createJobButton}
       </div>
     </div>
   `;
@@ -11374,19 +11379,46 @@ function documentTypeVariants(type, fileName = "") {
         showToast(`Job saved, but file upload failed: ${uploadError.message || uploadError}`, true);
       }
 
+      // Create Job from an unassigned cost tracker: the tracker moves to the new
+      // job and takes the name every job tracker gets ("JobNumber ProjectName").
+      // The job is already saved here, so a failed move is reported, not thrown:
+      // throwing would leave the popup open and a second save would hit the
+      // job that now exists.
+      let movedTracker = null;
+      let trackerMoveError = "";
       if (pendingTrackerId && !editingId) {
         const tracker = (state.data.costTrackers || []).find((row) => row.id === pendingTrackerId);
-        if (tracker) {
-          const snapshot = typeof buildTrackerAssignmentSnapshot === "function"
-            ? buildTrackerAssignmentSnapshot(tracker, job.id)
-            : { summary: costTrackerSummary(tracker), html: tracker.html_snapshot || "" };
-          const updatedTracker = await updateRow("cost_trackers", tracker.id, {
-            job_id: job.id,
-            summary: snapshot.summary,
-            html_snapshot: snapshot.html,
-            last_synced_at: new Date().toISOString()
-          });
-          if (typeof mergeStateRow === "function") mergeStateRow("costTrackers", updatedTracker);
+        if (!tracker) {
+          trackerMoveError = "the cost tracker was not found";
+        } else if (tracker.job_id && String(tracker.job_id) !== String(job.id)) {
+          trackerMoveError = "the cost tracker is already assigned to another job";
+        } else {
+          try {
+            const trackerName = [job.job_number, job.job_name]
+              .map((part) => String(part || "").replace(/\s+/g, " ").trim())
+              .filter(Boolean)
+              .join(" ") || (typeof getTrackerName === "function" ? getTrackerName(tracker) : "Cost Tracker");
+            const renamed = {
+              ...tracker,
+              tracker_name: trackerName,
+              summary: { ...costTrackerSummary(tracker), trackerName, tracker_name: trackerName }
+            };
+            const snapshot = typeof buildTrackerAssignmentSnapshot === "function"
+              ? buildTrackerAssignmentSnapshot(renamed, job.id)
+              : { summary: renamed.summary, html: tracker.html_snapshot || "" };
+            const updatedTracker = await updateRow("cost_trackers", tracker.id, {
+              job_id: job.id,
+              tracker_name: trackerName,
+              summary: snapshot.summary,
+              html_snapshot: snapshot.html,
+              download_filename: typeof safeFileName === "function" ? safeFileName(`${trackerName}-cost-tracker.html`) : undefined,
+              last_synced_at: new Date().toISOString()
+            });
+            if (typeof mergeStateRow === "function") mergeStateRow("costTrackers", updatedTracker);
+            movedTracker = updatedTracker;
+          } catch (moveError) {
+            trackerMoveError = moveError?.message || String(moveError);
+          }
         }
       }
 
@@ -11394,13 +11426,20 @@ function documentTypeVariants(type, fileName = "") {
       try { refreshWebsiteLists(); } catch {}
 
       form.reset();
+      // A hidden input keeps its value through form.reset().
+      const pendingField = form.querySelector('[name="pending_cost_tracker_id"]');
+      if (pendingField) pendingField.value = "";
       try { if (typeof resetJobFormMode === "function") resetJobFormMode(); } catch {}
       await loadAllData({ silent: true, only: ["jobs", "clients"] });
       try { refreshWebsiteLists(); } catch {}
       try { renderUploadedFilesPanel(); } catch {}
 
       const uploadedText = uploadedDocs.length ? ` ${uploadedDocs.length} file${uploadedDocs.length === 1 ? "" : "s"} uploaded to Documents.` : "";
-      if (pendingTrackerId && !editingId) showToast(`Job saved and the unassigned cost tracker was assigned.${uploadedText}`);
+      if (pendingTrackerId && !editingId) {
+        const jobLabel = String(job.job_number || "").trim() || "The job";
+        if (movedTracker) showToast(`Job ${jobLabel} created. Its cost tracker moved to Assigned Cost Trackers.${uploadedText}`);
+        else showToast(`Job ${jobLabel} created, but the cost tracker was not moved (${trackerMoveError || "unknown error"}). Use Assign Job on the tracker to finish.${uploadedText}`, true);
+      }
       else showToast(`${editingId ? "Job updated" : "Job saved"}.${uploadedText}`);
     } catch (error) {
       // If this patch ever runs before the later dashboard helpers are available,
@@ -16294,7 +16333,9 @@ This removes it from the job documents list.`)) return;
     if (!overlay || !form) return;
 
     if (options.reset === true) resetJobFormForCreate();
-    if (typeof showView === "function") showView("jobs");
+    // keepView: the popup opens over the current page (Create Job from an
+    // unassigned cost tracker stays on Cost Trackers).
+    if (options.keepView !== true && typeof showView === "function") showView("jobs");
 
     overlay.classList.remove("hidden");
     overlay.setAttribute("aria-hidden", "false");
@@ -23525,6 +23566,94 @@ ${docs.length ? `
     try { recomputeCostTrackerTotals = window.recomputeCostTrackerTotals; } catch {}
   }
 
+  /* --- Assigned / Unassigned folders (Darren, 2026-12-18) -------------------
+     The list is split into two labelled, collapsible folders: "Assigned Cost
+     Trackers" (the tracker has a job) and "Unassigned Cost Trackers". Both
+     start open; closing one is remembered in this browser. The search box
+     filters here (the table-search guard hands Cost Trackers to this renderer,
+     as it does Timesheets): it matches the text a row shows (name, job number
+     and name, "Unassigned", rate total) and opens both folders while a term is
+     typed, hiding a folder with no matches. */
+  const CT_FOLDERS_CLOSED_KEY = "pimp_cost_tracker_folders_closed";
+
+  function closedCostTrackerFolders() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(CT_FOLDERS_CLOSED_KEY) || "[]");
+      return new Set(Array.isArray(saved) ? saved : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  function setCostTrackerFolderClosed(name, closed) {
+    const set = closedCostTrackerFolders();
+    if (closed) set.add(name);
+    else set.delete(name);
+    try { localStorage.setItem(CT_FOLDERS_CLOSED_KEY, JSON.stringify([...set])); } catch {}
+  }
+
+  function costTrackerSearchText(row) {
+    const job = findJobSafe(row.job_id);
+    return [
+      trackerTitle(row),
+      row.job_id ? "Assigned tracker" : "Saved without job Unassigned Assign below or create a job",
+      job?.job_number,
+      job?.job_name,
+      moneyText(trackerRate(row)),
+      row.tracker_name,
+      row.cost_tracker_name,
+      row.notes,
+      row.status
+    ].filter(Boolean).join(" ").replace(/\s+/g, " ").toLowerCase();
+  }
+
+  function costTrackerRowHtml(row) {
+    const job = findJobSafe(row.job_id);
+    const jobLabel = job
+      ? `<strong>${safe(job.job_number || "-")}</strong><br><span class="muted">${safe(job.job_name || "")}</span>`
+      : `<strong>Unassigned</strong><br><span class="muted">Assign below or create a job</span>`;
+    const assignControl = buildAssign(row);
+    const rowId = safe(row.id || "");
+    return `
+        <tr class="${row.job_id ? "" : "is-unassigned"}">
+          <td data-label="Name" class="title-cell"><strong>${safe(trackerTitle(row))}</strong><br><span class="muted">${row.job_id ? "Assigned tracker" : "Saved without job"}</span></td>
+          <td data-label="Job / Assignment" class="assignment-cell">${jobLabel}${assignControl}</td>
+          <td data-label="Rate Total" class="money-cell rate-total-cell">${moneyText(trackerRate(row))}</td>
+          <td data-label="Actions" class="table-actions">
+            <button class="link-btn" data-edit-cost="${rowId}" type="button">Edit</button>
+            <button class="link-btn" data-preview-cost="${rowId}" type="button">View</button>
+            <button class="link-btn" data-download-cost="${rowId}" type="button">Download</button>
+            ${row.job_id
+              ? `<button class="link-btn" data-invoice-from-cost="${rowId}" type="button">Invoice</button>`
+              : `<button class="link-btn create-job-from-cost-btn" data-create-job-from-cost="${rowId}" type="button" title="Make this tracker's job a real job">Create Job</button>`}
+            <button class="link-btn danger-text" data-delete-type="costTrackers" data-delete-id="${rowId}" type="button">Delete</button>
+          </td>
+        </tr>
+      `;
+  }
+
+  function costTrackerFolderHtml(name, label, list, emptyText, { term, closed }) {
+    if (term && !list.length) return "";
+    const open = Boolean(term) || !closed.has(name);
+    const countText = `${list.length} ${list.length === 1 ? "tracker" : "trackers"}`;
+    const header = `
+        <tr class="ct-folder-header ${open ? "is-open" : "is-closed"}" data-ct-folder="${name}" tabindex="0" role="button" aria-expanded="${open ? "true" : "false"}">
+          <td colspan="4">
+            <div class="ct-folder-headrow">
+              <span class="ct-folder-caret" aria-hidden="true">${open ? "&#9662;" : "&#9656;"}</span>
+              <span class="ct-folder-icon" aria-hidden="true">&#128193;</span>
+              <strong class="ct-folder-label">${label}</strong>
+              <span class="ct-folder-count">${countText}</span>
+            </div>
+          </td>
+        </tr>`;
+    if (!open) return header;
+    const body = list.length
+      ? list.map(costTrackerRowHtml).join("")
+      : `<tr class="ct-folder-empty"><td colspan="4" class="muted">${emptyText}</td></tr>`;
+    return header + body;
+  }
+
   window.renderCostTrackers = function renderCostTrackersRateOnlyTable() {
     const tableBody = qs("#costTrackersTable");
     const count = qs("#costTrackersCount");
@@ -23542,36 +23671,67 @@ ${docs.length ? `
       `;
     }
 
-    const rows = typeof filtered === "function"
-      ? filtered(state?.data?.costTrackers || [], ["tracker_name", "cost_tracker_name", "notes", "status"])
-      : (state?.data?.costTrackers || []);
+    const term = String(qs("#costTrackersSearch")?.value || "").trim().toLowerCase();
+    const all = state?.data?.costTrackers || [];
+    const rows = term ? all.filter((row) => costTrackerSearchText(row).includes(term)) : all;
 
     count.textContent = rows.length;
 
-    tableBody.innerHTML = rows.map((row) => {
-      const job = findJobSafe(row.job_id);
-      const jobLabel = job
-        ? `<strong>${safe(job.job_number || "-")}</strong><br><span class="muted">${safe(job.job_name || "")}</span>`
-        : `<strong>Unassigned</strong><br><span class="muted">Assign below or create a job</span>`;
-      const assignControl = buildAssign(row);
-      const rowId = safe(row.id || "");
-      return `
-        <tr class="${row.job_id ? "" : "is-unassigned"}">
-          <td data-label="Name" class="title-cell"><strong>${safe(trackerTitle(row))}</strong><br><span class="muted">${row.job_id ? "Assigned tracker" : "Saved without job"}</span></td>
-          <td data-label="Job / Assignment" class="assignment-cell">${jobLabel}${assignControl}</td>
-          <td data-label="Rate Total" class="money-cell rate-total-cell">${moneyText(trackerRate(row))}</td>
-          <td data-label="Actions" class="table-actions">
-            <button class="link-btn" data-edit-cost="${rowId}" type="button">Edit</button>
-            <button class="link-btn" data-preview-cost="${rowId}" type="button">View</button>
-            <button class="link-btn" data-download-cost="${rowId}" type="button">Download</button>
-            ${row.job_id ? `<button class="link-btn" data-invoice-from-cost="${rowId}" type="button">Invoice</button>` : ""}
-            <button class="link-btn danger-text" data-delete-type="costTrackers" data-delete-id="${rowId}" type="button">Delete</button>
-          </td>
-        </tr>
-      `;
-    }).join("") || `<tr><td colspan="4" class="muted">No records found.</td></tr>`;
+    // A job picked in a row's Assign dropdown but not assigned yet survives
+    // the redraw (a search keystroke redraws the list). Only a real pick
+    // counts (the dropdown differs from the job it was drawn with), and only
+    // while the tracker still has that job: after Create Job or an assign
+    // the row must show the tracker's new job, not the old dropdown value.
+    const pendingAssign = new Map();
+    qsa("[data-assign-job-select]", tableBody).forEach((select) => {
+      const drawnWith = [...select.options].find((option) => option.defaultSelected)?.value || "";
+      if (select.value !== drawnWith) pendingAssign.set(select.dataset.assignJobSelect, { value: select.value, drawnWith });
+    });
+
+    const options = { term, closed: closedCostTrackerFolders() };
+    const html = [
+      costTrackerFolderHtml("assigned", "Assigned Cost Trackers", rows.filter((row) => row.job_id), "No cost trackers are assigned to a job yet.", options),
+      costTrackerFolderHtml("unassigned", "Unassigned Cost Trackers", rows.filter((row) => !row.job_id), "No unassigned cost trackers.", options)
+    ].join("");
+    tableBody.innerHTML = html || `<tr><td colspan="4" class="muted">No matching cost trackers.</td></tr>`;
+
+    pendingAssign.forEach(({ value, drawnWith }, trackerId) => {
+      const tracker = all.find((row) => String(row.id) === trackerId);
+      if (!tracker || String(tracker.job_id || "") !== drawnWith) return;
+      const select = qsa("[data-assign-job-select]", tableBody).find((node) => node.dataset.assignJobSelect === trackerId);
+      if (!select || select.value === value) return;
+      if (![...select.options].some((option) => option.value === value)) {
+        try { if (typeof fillJobAssignmentOptions === "function") fillJobAssignmentOptions(select); } catch {}
+      }
+      if ([...select.options].some((option) => option.value === value)) select.value = value;
+    });
   };
   try { renderCostTrackers = window.renderCostTrackers; } catch {}
+
+  function toggleCostTrackerFolder(header) {
+    const name = header?.dataset?.ctFolder;
+    if (!name) return;
+    // While searching both folders are shown open; a click then does nothing.
+    if (String(qs("#costTrackersSearch")?.value || "").trim()) return;
+    setCostTrackerFolderClosed(name, header.getAttribute("aria-expanded") === "true");
+    window.renderCostTrackers();
+    try { qs(`#costTrackersTable [data-ct-folder="${name}"]`)?.focus({ preventScroll: true }); } catch {}
+  }
+
+  document.addEventListener("click", (event) => {
+    const header = event.target?.closest?.("#costTrackersTable .ct-folder-header");
+    if (!header) return;
+    event.preventDefault();
+    toggleCostTrackerFolder(header);
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    const header = event.target?.closest?.("#costTrackersTable .ct-folder-header");
+    if (!header) return;
+    event.preventDefault();
+    toggleCostTrackerFolder(header);
+  });
 
   function runFinalCleanup() {
     cleanupJobDetailsLabels();
@@ -29024,9 +29184,19 @@ ${docs.length ? `
   wrapGlobalFunction("openJobModal", (previous) => function openJobModalStayOnOpenJobs(options = {}) {
     const result = previous.apply(this, arguments);
     moveJobModalToBody();
-    showOpenJobsView();
+    if (options?.keepView !== true) showOpenJobsView();
     return result;
   });
+
+  // Create Job from an unassigned cost tracker returns to Cost Trackers (where
+  // the tracker now sits in the Assigned folder), not to Open Jobs. Read this
+  // before the save runs: a successful save resets the form.
+  function isCreateJobFromTracker(form) {
+    if (!form?.querySelector) return false;
+    const pending = form.querySelector('[name="pending_cost_tracker_id"]')?.value || "";
+    const recordId = form.querySelector('[name="record_id"]')?.value || "";
+    return Boolean(pending) && !recordId;
+  }
 
   wrapGlobalFunction("loadJobIntoForm", (previous) => function loadJobIntoFormStayOnOpenJobs(job) {
     const result = previous.apply(this, arguments);
@@ -29036,6 +29206,11 @@ ${docs.length ? `
   });
 
   wrapGlobalFunction("handleCreateJob", (previous) => async function handleCreateJobStayOnOpenJobs(event) {
+    if (isCreateJobFromTracker(event?.currentTarget || qs("#jobForm"))) {
+      const trackerResult = await previous.apply(this, arguments);
+      moveJobModalToBody();
+      return trackerResult;
+    }
     const result = await previous.apply(this, arguments);
     showOpenJobsView();
     moveJobModalToBody();
@@ -29169,6 +29344,7 @@ ${docs.length ? `
 
   document.addEventListener("submit", (event) => {
     if (event.target?.id !== "jobForm") return;
+    if (isCreateJobFromTracker(event.target)) return;
     // Older submit listeners may still run by reference and switch to Closed Jobs.
     // Re-assert Open Jobs after the save/update/data refresh finishes.
     [0, 150, 500, 1000, 1800].forEach((delay) => setTimeout(showOpenJobsView, delay));
@@ -31581,10 +31757,12 @@ function on(selector, eventName, handler) {
   // The dashboard renders every open job and, per row, looks up its latest
   // invoice, latest cost tracker, and attached documents. Doing that with a
   // fresh Array.filter/sort each time is O(jobs x rows) per render. These cached
-  // maps make each lookup O(1). A map is rebuilt only when its source array is
-  // replaced (a fresh load) or changes length (a row added/removed); in-place
-  // edits to a row's fields are still reflected because the maps hold the row
-  // objects by reference.
+  // maps make each lookup O(1). They are dropped at the start of every render
+  // (renderStableOpenJobs), so each render builds them once from the current
+  // rows. Keeping them across renders went stale: mergeStateRow swaps in a new
+  // row object at the same index (same array, same length), so a tracker moved
+  // onto a job (Assign Job, Create Job from a tracker) kept its old, job-less
+  // copy here, and the job's Cost Tracker chip stayed grey with no Rate Total.
   const _latestCache = new Map(); // sourceKey -> { src, len, map(job_id -> latest row) }
 
   function latestByJob(sourceKey, rows) {
@@ -31841,6 +32019,8 @@ function on(selector, eventName, handler) {
     if (!tbody || renderingStableOpenJobs) return;
     renderingStableOpenJobs = true;
     try {
+      _latestCache.clear();
+      _docsSrc = null;
       normalizeOpenJobsHeader();
       // Read the search box once, not once per job.
       const term = clean(qs("#dashboardActiveJobsSearch")?.value).toLowerCase();
@@ -36439,4 +36619,292 @@ function on(selector, eventName, handler) {
   }, true);
 
   window.PIMP_openMaterialList = openPicker;
+})();
+
+/* ==========================================================================
+   UNASSIGNED COST TRACKER -> REAL JOB (Darren, 2026-12-18)
+   --------------------------------------------------------------------------
+   An unassigned cost tracker carries only a job name, typed in the sheet's
+   PROJECT NAME box (the other header cells belong to a real job). "Create
+   Job" on its row in the Unassigned folder opens the New Job popup over the
+   Cost Trackers page with that name filled in. Saving creates the job and
+   moves the tracker onto it, so it lands in the Assigned folder.
+
+   The move itself runs in handleCreateJobWithFileUploads (it reads the
+   form's hidden pending_cost_tracker_id). This section owns opening the
+   popup, the link's lifetime (any other way of opening the popup drops it;
+   Clear All keeps it), the checks before the save, and the name box.
+   ========================================================================== */
+(function installCreateJobFromUnassignedTracker() {
+  const DEFAULT_UNASSIGNED_NAME = "Unassigned Cost Tracker";
+  // Names the app gives a tracker nobody named: not a job name.
+  const PLACEHOLDER_NAMES = new Set(["", "unassigned cost tracker", "untitled cost tracker", "cost tracker", "draft cost tracker"]);
+
+  const qs = (selector, root = document) => root.querySelector(selector);
+  const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
+  const toast = (message, isError = false) => { try { showToast(message, isError); } catch {} };
+  const field = (form, name) => form?.querySelector(`[name="${name}"]`) || null;
+  const jobForm = () => qs("#jobForm");
+
+  function findTracker(id) {
+    if (!id) return null;
+    return (state?.data?.costTrackers || []).find((row) => String(row.id) === String(id)) || null;
+  }
+
+  function trackerJobName(tracker) {
+    let summary = {};
+    try { summary = costTrackerSummary(tracker) || {}; } catch {}
+    const name = clean(tracker?.tracker_name || summary.trackerName || summary.tracker_name || tracker?.cost_tracker_name);
+    return PLACEHOLDER_NAMES.has(name.toLowerCase()) ? "" : name;
+  }
+
+  /* --- The link between the job popup and a tracker ------------------------ */
+  function pendingField(form = jobForm()) {
+    if (!form) return null;
+    try { if (!field(form, "pending_cost_tracker_id")) ensureHiddenInput("#jobForm", "pending_cost_tracker_id"); } catch {}
+    return field(form, "pending_cost_tracker_id");
+  }
+
+  function trackerNote(form = jobForm()) {
+    if (!form) return null;
+    let note = qs("#jobFormTrackerNote", form);
+    if (!note) {
+      note = document.createElement("p");
+      note.id = "jobFormTrackerNote";
+      note.className = "job-tracker-note";
+      note.hidden = true;
+      form.insertBefore(note, qs(".form-grid", form) || form.firstChild);
+    }
+    return note;
+  }
+
+  function setText(node, text) {
+    if (node && node.textContent !== text) node.textContent = text;
+  }
+
+  function showTrackerMode(form, tracker) {
+    setText(qs("#jobFormTitle"), "Create Job from Cost Tracker");
+    setText(qs("#jobSubmitBtn"), "Create Job");
+    const note = trackerNote(form);
+    if (!note) return;
+    const name = trackerJobName(tracker);
+    // A job's tracker takes its Total Days from the job's dates (no dates: no
+    // days), so say what the tracker has now.
+    let days = 0;
+    try { days = Number(costTrackerSummary(tracker)?.totalJobDays) || 0; } catch {}
+    const daysText = days > 0 ? ` Its Total Days (now ${days}) will follow this job's dates.` : "";
+    setText(note, `Cost tracker ${name ? `"${name}"` : "(no job name yet)"} moves to this new job when you save it, into Assigned Cost Trackers.${daysText}`);
+    note.hidden = false;
+  }
+
+  function clearTrackerLink(form = jobForm()) {
+    const pending = form ? field(form, "pending_cost_tracker_id") : null;
+    if (pending && pending.value) pending.value = "";
+    const note = form ? qs("#jobFormTrackerNote", form) : null;
+    if (note && !note.hidden) note.hidden = true;
+  }
+
+  function openJobFormForTracker(trackerId) {
+    const tracker = findTracker(trackerId);
+    if (!tracker) {
+      toast("Cost tracker not found. Refresh and try again.", true);
+      return;
+    }
+    if (tracker.job_id) {
+      toast("This cost tracker is already assigned to a job.", true);
+      try { window.renderCostTrackers?.(); } catch {}
+      return;
+    }
+    if (typeof window.openJobModal !== "function") return;
+
+    // A full reset first: a draft left in the popup must not ride along.
+    window.openJobModal({ reset: true, keepView: true, fromTracker: true });
+    const form = jobForm();
+    const pending = pendingField(form);
+    if (!form || !pending) return;
+    pending.value = tracker.id;
+    const nameInput = field(form, "job_name");
+    if (nameInput) nameInput.value = trackerJobName(tracker);
+    const status = field(form, "status");
+    if (status) status.value = "active";
+    showTrackerMode(form, tracker);
+  }
+  window.loadJobFormForTracker = openJobFormForTracker;
+  try { loadJobFormForTracker = window.loadJobFormForTracker; } catch {}
+
+  // Any other way of opening the popup (+ New Job, Edit) is not about the tracker.
+  const previousOpenJobModal = window.openJobModal;
+  if (typeof previousOpenJobModal === "function") {
+    window.openJobModal = function openJobModalWithTrackerLink(options = {}) {
+      if (options?.fromTracker !== true) clearTrackerLink();
+      return previousOpenJobModal.apply(this, arguments);
+    };
+  }
+
+  const previousLoadJobIntoForm = window.loadJobIntoForm;
+  if (typeof previousLoadJobIntoForm === "function") {
+    window.loadJobIntoForm = function loadJobIntoFormWithoutTrackerLink() {
+      clearTrackerLink();
+      return previousLoadJobIntoForm.apply(this, arguments);
+    };
+    try { loadJobIntoForm = window.loadJobIntoForm; } catch {}
+  }
+
+  // Clear All empties every input, the hidden link too, and retitles the
+  // popup "Create Job"; saving after it would make a job without moving the
+  // tracker. Keep the link (the typed fields still clear). The button's own
+  // listener was bound to the clear function before this file finished
+  // loading, so wrap the click instead: note the tracker on the way down
+  // (capture), put it back on the way up (bubble), after the clear ran.
+  let trackerBeforeClear = null;
+  document.addEventListener("click", (event) => {
+    if (!event.target?.closest?.("#clearJobFormBtn")) return;
+    const form = jobForm();
+    const recordId = field(form, "record_id")?.value || "";
+    trackerBeforeClear = recordId ? null : findTracker(field(form, "pending_cost_tracker_id")?.value);
+  }, true);
+  document.addEventListener("click", (event) => {
+    if (!event.target?.closest?.("#clearJobFormBtn")) return;
+    const tracker = trackerBeforeClear;
+    trackerBeforeClear = null;
+    if (!tracker || tracker.job_id) return;
+    const form = jobForm();
+    const pending = pendingField(form);
+    if (pending) pending.value = tracker.id;
+    showTrackerMode(form, tracker);
+  });
+
+  /* --- Checks before the save ---------------------------------------------- */
+  function sameJobNumber(job, number, externalId) {
+    return clean(job?.job_number).toLowerCase() === number.toLowerCase()
+      || (externalId && String(job?.external_id || "") === externalId);
+  }
+
+  function trackerSaveProblem(form, trackerId) {
+    const tracker = findTracker(trackerId);
+    if (!tracker) {
+      return { unlink: true, message: "That cost tracker no longer exists. Press Create Job again to save this as a job on its own, or close the window." };
+    }
+    if (tracker.job_id) {
+      return { unlink: true, message: "That cost tracker was already assigned to a job. Press Create Job again to save this as a job on its own, or close the window." };
+    }
+    // Saving a job number that is already used updates that job (see
+    // saveJobToSupabase): its details would be overwritten and the tracker
+    // put on it. Here the user means a new job, so stop and say so.
+    const number = clean(field(form, "job_number")?.value);
+    if (number) {
+      const externalId = `job:${String(field(form, "job_number")?.value || "").trim()}`;
+      const existing = (state?.data?.jobs || []).find((job) => sameJobNumber(job, number, externalId));
+      if (existing) {
+        const name = clean(existing.job_name);
+        return {
+          focus: "job_number",
+          message: `Job number ${number} is already used${name ? ` by "${name}"` : ""}. Enter a new job number, or close this window and use Assign Job to put the tracker on that job.`
+        };
+      }
+    }
+    return null;
+  }
+
+  const previousHandleCreateJob = window.handleCreateJob;
+  if (typeof previousHandleCreateJob === "function") {
+    // Not async: the save chain must start inside the submit event (later
+    // wrappers read event.currentTarget).
+    window.handleCreateJob = function handleCreateJobFromTrackerChecks(event) {
+      const form = event?.currentTarget?.id === "jobForm" ? event.currentTarget : jobForm();
+      const trackerId = field(form, "pending_cost_tracker_id")?.value || "";
+      const recordId = field(form, "record_id")?.value || "";
+      if (trackerId && !recordId) {
+        const problem = trackerSaveProblem(form, trackerId);
+        if (problem) {
+          event?.preventDefault?.();
+          if (problem.unlink) {
+            clearTrackerLink(form);
+            setText(qs("#jobFormTitle"), "Create Job");
+            setText(qs("#jobSubmitBtn"), "Create Job");
+            try { window.renderCostTrackers?.(); } catch {}
+          }
+          toast(problem.message, true);
+          if (problem.focus) { try { field(form, problem.focus)?.focus(); } catch {} }
+          return Promise.resolve();
+        }
+      }
+      return previousHandleCreateJob.apply(this, arguments);
+    };
+    try { handleCreateJob = window.handleCreateJob; } catch {}
+  }
+
+  /* --- PROJECT NAME box on an unassigned tracker ----------------------------
+     The tracker's name lives in the hidden cost_tracker_name input (what the
+     save reads). The box shows it while the tracker has no job and writes it
+     back as it is typed; left empty, the tracker keeps the default name. */
+  function nameBox() {
+    const strong = qs("#sheetJobName");
+    if (!strong) return null;
+    let input = qs("#sheetUnassignedJobName");
+    if (!input) {
+      input = document.createElement("input");
+      input.id = "sheetUnassignedJobName";
+      input.type = "text";
+      input.className = "sheet-unassigned-name";
+      input.placeholder = "Type the job name";
+      input.autocomplete = "off";
+      input.setAttribute("aria-label", "Project name (the job name for this unassigned cost tracker)");
+      // No text nodes around it: the header patches rewrite this cell's text nodes.
+      strong.after(input);
+    }
+    return input;
+  }
+
+  function syncNameBox() {
+    const form = qs("#costTrackerForm");
+    const input = nameBox();
+    if (!form || !input) return;
+    const unassigned = !field(form, "job_id")?.value;
+    const cell = input.closest(".sheet-meta-cell");
+    if (cell && cell.classList.contains("has-unassigned-name") !== unassigned) {
+      cell.classList.toggle("has-unassigned-name", unassigned);
+    }
+    if (!unassigned || document.activeElement === input) return;
+    const stored = clean(field(form, "cost_tracker_name")?.value);
+    const shown = PLACEHOLDER_NAMES.has(stored.toLowerCase()) ? "" : stored;
+    if (input.value !== shown) input.value = shown;
+  }
+
+  ["loadCostTrackerIntoForm", "updateCostSheetHeaderFromSelectedJob", "updateCostSheetHeaderFromJob", "resetCostTrackerForm"].forEach((name) => {
+    const previous = window[name];
+    if (typeof previous !== "function") return;
+    window[name] = function withUnassignedNameBox() {
+      const result = previous.apply(this, arguments);
+      try { syncNameBox(); } catch {}
+      return result;
+    };
+    try { eval(`${name} = window["${name}"]`); } catch {}
+  });
+
+  document.addEventListener("input", (event) => {
+    if (event.target?.id !== "sheetUnassignedJobName") return;
+    const form = qs("#costTrackerForm");
+    const next = clean(event.target.value) || DEFAULT_UNASSIGNED_NAME;
+    const stored = field(form, "cost_tracker_name");
+    if (stored && stored.value !== next) stored.value = next;
+    setText(qs("#sheetJobName"), next);
+    setText(qs("#sheetTrackerNameDisplay"), next);
+  });
+
+  document.addEventListener("keydown", (event) => {
+    // Enter in a text box would submit (save) the whole cost tracker.
+    if (event.key === "Enter" && event.target?.id === "sheetUnassignedJobName") event.preventDefault();
+  });
+
+  document.addEventListener("focusout", (event) => {
+    if (event.target?.id === "sheetUnassignedJobName") syncNameBox();
+  });
+
+  document.addEventListener("change", (event) => {
+    if (event.target?.matches?.('#costTrackerForm [name="job_id"]')) syncNameBox();
+  });
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", syncNameBox, { once: true });
+  else syncNameBox();
 })();
